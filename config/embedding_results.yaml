@@ -1,0 +1,64 @@
+metadata:
+  created: '2026-02-26'
+  source_data: GLDAS-2.1 dekadal rootzone_sm_mean
+  variable: rootzone_sm_mean
+  cross_validation: lib=pred with exclusionRadius=1
+  plateau_threshold: 0.05
+results:
+  east_africa_2010_2011:
+    optimal_E: 1
+    optimal_tau: 1
+    optimal_theta: 0.0
+    peak_rho: 0.996913
+    mae_at_optimal_E: 1.7651402669118594
+    nonlinearity_confirmed: false
+    plateau_range:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+    - 9
+    - 10
+    low_skill_warning: false
+  southern_africa_2015_2017:
+    optimal_E: 1
+    optimal_tau: 1
+    optimal_theta: 0.0
+    peak_rho: 0.995429
+    mae_at_optimal_E: 1.625536831864642
+    nonlinearity_confirmed: false
+    plateau_range:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+    - 9
+    - 10
+    low_skill_warning: false
+  east_africa_2019_2020:
+    optimal_E: 1
+    optimal_tau: 1
+    optimal_theta: 0.0
+    peak_rho: 0.995796
+    mae_at_optimal_E: 1.7570064136413435
+    nonlinearity_confirmed: false
+    plateau_range:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+    - 9
+    - 10
+    low_skill_warning: false
