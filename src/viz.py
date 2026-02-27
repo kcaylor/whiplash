@@ -319,6 +319,235 @@ def plot_embedding_comparison(
     return fig, axes
 
 
+def _map_dekad_to_series(
+    dekads: np.ndarray,
+    climatology: pd.DataFrame,
+    value_col: str,
+) -> np.ndarray:
+    lookup = climatology.set_index("dekad")[value_col].reindex(np.arange(1, 37))
+    values = lookup.to_numpy(dtype=float)
+    return values[dekads - 1]
+
+
+def plot_money_figure(
+    sm_ts: xr.DataArray,
+    velocity_ds: xr.Dataset,
+    climatology: pd.DataFrame,
+    event: dict,
+    title: str | None = None,
+) -> tuple[plt.Figure, list[plt.Axes]]:
+    """Generate the three-panel Money Plot for event validation."""
+    if "time" not in sm_ts.coords:
+        raise ValueError("sm_ts must include a 'time' coordinate.")
+    if "time" not in velocity_ds.coords:
+        raise ValueError("velocity_ds must include a 'time' coordinate.")
+
+    sm_time = pd.DatetimeIndex(sm_ts["time"].values).tz_localize(None)
+    vel_time = pd.DatetimeIndex(velocity_ds["time"].values).tz_localize(None)
+    dekad = ((sm_time.month - 1) * 3 + np.where(sm_time.day <= 10, 1, np.where(sm_time.day <= 20, 2, 3))).astype(int)
+
+    speed_ratio = pd.Series(np.asarray(velocity_ds["speed_ratio"].values, dtype=float), index=vel_time).reindex(sm_time)
+    whiplash = pd.Series(np.asarray(velocity_ds["whiplash_index"].values, dtype=float), index=vel_time).reindex(sm_time)
+
+    speed_mean = _map_dekad_to_series(dekad, climatology, "speed_mean")
+    speed_std = _map_dekad_to_series(dekad, climatology, "speed_std")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio_low = np.maximum((speed_mean - speed_std) / speed_mean, 0.0)
+        ratio_high = (speed_mean + speed_std) / speed_mean
+
+    drought_start = pd.Timestamp(event["drought_period"][0]).tz_localize(None)
+    drought_end = pd.Timestamp(event["drought_period"][1]).tz_localize(None)
+    flood_start = pd.Timestamp(event["flood_period"][0]).tz_localize(None)
+    flood_end = pd.Timestamp(event["flood_period"][1]).tz_localize(None)
+    center = drought_start + (flood_end - drought_start) / 2
+    x_min = center - pd.Timedelta(days=540)
+    x_max = center + pd.Timedelta(days=540)
+
+    fig, axes_arr = plt.subplots(
+        3,
+        1,
+        figsize=(11.0, 8.6),
+        sharex=True,
+        gridspec_kw={"hspace": 0.08},
+        constrained_layout=True,
+    )
+    axes: list[plt.Axes] = list(axes_arr)
+
+    axes[0].plot(sm_time, np.asarray(sm_ts.values, dtype=float), color="#003f5c", linewidth=1.9)
+    axes[0].axvspan(drought_start, drought_end, color="#d1495b", alpha=0.2, label="Drought")
+    axes[0].axvspan(flood_start, flood_end, color="#2a9d8f", alpha=0.2, label="Flood")
+    normal = event.get("normal_comparison", {})
+    if isinstance(normal, dict) and "year" in normal:
+        normal_marker = pd.Timestamp(f"{int(normal['year'])}-07-01")
+        axes[0].axvline(normal_marker, color="#457b9d", linestyle="--", linewidth=1.1, alpha=0.95)
+    axes[0].set_ylabel("SM")
+    axes[0].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+    axes[0].legend(loc="upper left")
+
+    axes[1].fill_between(sm_time, ratio_low, ratio_high, color="#cccccc", alpha=0.3)
+    axes[1].plot(sm_time, speed_ratio.values, color="#1f4e79", linewidth=1.7)
+    axes[1].axhline(1.0, color="black", linewidth=1.0, alpha=0.5)
+    axes[1].set_ylabel("Speed ratio")
+    axes[1].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+
+    reversal_start = drought_end - pd.Timedelta(days=30)
+    reversal_end = flood_start + pd.Timedelta(days=30)
+    axes[2].plot(sm_time, whiplash.values, color="#e63946", linewidth=1.7)
+    axes[2].axvspan(reversal_start, reversal_end, color="#f4a261", alpha=0.18, label="Reversal window")
+    axes[2].set_ylabel("Whiplash")
+    axes[2].set_xlabel("Date")
+    axes[2].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+    axes[2].legend(loc="upper left")
+
+    axes[0].set_xlim(x_min, x_max)
+    fig.suptitle(title or f"{event.get('name', event.get('id', 'Event'))}: Money Plot")
+    return fig, axes
+
+
+def _pad_to_three_dimensions(values: np.ndarray) -> np.ndarray:
+    arr = np.asarray(values, dtype=float)
+    if arr.ndim != 2:
+        raise ValueError("Input must be a 2D array.")
+    if arr.shape[1] >= 3:
+        return arr[:, :3]
+    if arr.shape[1] == 2:
+        third = np.roll(arr[:, 1], 1)
+        third[0] = third[1] if len(third) > 1 else 0.0
+        return np.column_stack([arr, third])
+    lag1 = np.roll(arr[:, 0], 1)
+    lag2 = np.roll(arr[:, 0], 2)
+    if len(lag1) > 1:
+        lag1[0] = lag1[1]
+    if len(lag2) > 2:
+        lag2[:2] = lag2[2]
+    return np.column_stack([arr[:, 0], lag1, lag2])
+
+
+def plot_attractor_vectors(
+    coordinates: np.ndarray,
+    time_index: pd.DatetimeIndex,
+    v_observed: np.ndarray,
+    whiplash_index: np.ndarray,
+    highlight_periods: dict[str, tuple[str, str]] | None = None,
+    title: str | None = None,
+    elev: float = 25.0,
+    azim: float = 135.0,
+) -> tuple[plt.Figure, plt.Axes]:
+    """Plot 3D attractor trajectory with velocity arrows colored by whiplash intensity."""
+    coords = _pad_to_three_dimensions(np.asarray(coordinates, dtype=float))
+    v_obs = _pad_to_three_dimensions(np.asarray(v_observed, dtype=float))
+    aligned_time = _validate_time_index(time_index, coords.shape[0])
+    whiplash = np.asarray(whiplash_index, dtype=float).reshape(-1)
+    if whiplash.size != coords.shape[0]:
+        raise ValueError("whiplash_index length must match number of rows.")
+
+    fig = plt.figure(figsize=(8.6, 6.4))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.plot(coords[:, 0], coords[:, 1], coords[:, 2], color="#bdbdbd", linewidth=1.0, alpha=0.8)
+
+    finite_whiplash = whiplash[np.isfinite(whiplash)]
+    vmin = float(np.nanmin(finite_whiplash)) if finite_whiplash.size else 0.0
+    vmax = float(np.nanmax(finite_whiplash)) if finite_whiplash.size else 1.0
+    norm = plt.Normalize(vmin=vmin, vmax=vmax if vmax > vmin else vmin + 1.0)
+    cmap = plt.get_cmap("coolwarm")
+
+    step = max(1, coords.shape[0] // 120)
+    for idx in range(0, coords.shape[0], step):
+        color = cmap(norm(whiplash[idx])) if np.isfinite(whiplash[idx]) else (0.6, 0.6, 0.6, 0.7)
+        ax.quiver(
+            coords[idx, 0],
+            coords[idx, 1],
+            coords[idx, 2],
+            v_obs[idx, 0],
+            v_obs[idx, 1],
+            v_obs[idx, 2],
+            length=0.35,
+            normalize=False,
+            color=color,
+            linewidth=0.7,
+            alpha=0.9,
+        )
+
+    if highlight_periods:
+        for period_name, (start, end) in highlight_periods.items():
+            mask = (aligned_time >= pd.Timestamp(start)) & (aligned_time <= pd.Timestamp(end))
+            if not np.any(mask):
+                continue
+            ax.scatter(
+                coords[mask, 0],
+                coords[mask, 1],
+                coords[mask, 2],
+                color=_period_color(period_name),
+                s=15,
+                alpha=0.9,
+                label=period_name,
+            )
+
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+    sm.set_array([])
+    fig.colorbar(sm, ax=ax, shrink=0.7, pad=0.08, label="Whiplash index")
+
+    ax.set_xlabel("SM(t)")
+    ax.set_ylabel("SM(t-τ)")
+    ax.set_zlabel("SM(t-2τ)")
+    ax.view_init(elev=elev, azim=azim)
+    ax.set_title(title or "Attractor Departure")
+    if highlight_periods:
+        ax.legend(loc="best")
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_speed_profile_polar(
+    climatology: pd.DataFrame,
+    event_year_speed: pd.DataFrame,
+    event_name: str | None = None,
+    title: str | None = None,
+) -> tuple[plt.Figure, plt.Axes]:
+    """Plot seasonal speed climatology versus event-year speed in polar coordinates."""
+    required_clim = {"dekad", "speed_mean", "speed_std"}
+    if not required_clim.issubset(climatology.columns):
+        raise ValueError("climatology must contain dekad, speed_mean, and speed_std.")
+    if "dekad" not in event_year_speed.columns:
+        raise ValueError("event_year_speed must contain a dekad column.")
+
+    speed_col = "speed" if "speed" in event_year_speed.columns else "speed_observed"
+    if speed_col not in event_year_speed.columns:
+        raise ValueError("event_year_speed must contain speed or speed_observed.")
+
+    clim = climatology.set_index("dekad").reindex(np.arange(1, 37))
+    event_series = event_year_speed.groupby("dekad", as_index=True)[speed_col].mean().reindex(np.arange(1, 37))
+
+    angles = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
+    theta = np.r_[angles, angles[0]]
+
+    mean_vals = clim["speed_mean"].to_numpy(dtype=float)
+    std_vals = clim["speed_std"].to_numpy(dtype=float)
+    event_vals = event_series.to_numpy(dtype=float)
+
+    mean_cycle = np.r_[mean_vals, mean_vals[0]]
+    low_cycle = np.r_[mean_vals - std_vals, (mean_vals - std_vals)[0]]
+    high_cycle = np.r_[mean_vals + std_vals, (mean_vals + std_vals)[0]]
+    event_cycle = np.r_[event_vals, event_vals[0]]
+
+    fig, ax = plt.subplots(figsize=(7.2, 7.2), subplot_kw={"projection": "polar"})
+    ax.fill(theta, high_cycle, color="#d3d3d3", alpha=0.32)
+    ax.fill(theta, np.maximum(low_cycle, 0.0), color="white", alpha=1.0)
+    ax.plot(theta, mean_cycle, color="#7f7f7f", linewidth=1.8, label="Climatology mean")
+    ax.plot(theta, event_cycle, color="#1f4e79", linewidth=2.2, label=event_name or "Event year")
+
+    month_ticks = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
+    month_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    ax.set_xticks(month_ticks)
+    ax.set_xticklabels(month_labels)
+    ax.set_theta_zero_location("N")
+    ax.set_theta_direction(-1)
+    ax.set_title(title or "Seasonal Speed Profile", pad=20)
+    ax.legend(loc="upper right", bbox_to_anchor=(1.2, 1.1))
+    fig.tight_layout()
+    return fig, ax
+
+
 def plot_skill_curves(
     skill_data: dict,
     region_id: str,
