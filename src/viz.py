@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import pandas as pd
 import xarray as xr
 
 
@@ -105,6 +106,57 @@ def plot_region_map(
     ax.plot(rectangle_x, rectangle_y, transform=projection, color="#d1495b", linewidth=2.0)
     ax.fill(rectangle_x, rectangle_y, transform=projection, color="#edae49", alpha=0.25)
     ax.set_title(title or f"Region map: {region_config.get('name', 'region')}")
+    fig.tight_layout()
+    return fig, ax
+
+
+def plot_event_region(
+    event: dict,
+    title: str | None = None,
+) -> tuple[plt.Figure, plt.Axes]:
+    """Plot an event region bounding box on a basemap."""
+    if "region" in event and isinstance(event["region"], dict):
+        region = dict(event["region"])
+        region["name"] = event.get("id", event.get("name", "event_region"))
+    else:
+        region = dict(event)
+    plot_title = title or f"{event.get('name', region.get('name', 'Event'))} region"
+    return plot_region_map(region, title=plot_title)
+
+
+def plot_precipitation_anomaly(
+    anomaly_series: xr.DataArray,
+    drought_period: tuple[str, str] | None = None,
+    flood_period: tuple[str, str] | None = None,
+    title: str | None = None,
+    ylabel: str = "Precipitation anomaly (mm/month)",
+) -> tuple[plt.Figure, plt.Axes]:
+    """Plot monthly precipitation anomalies with drought/flood windows shaded."""
+    if "time" not in anomaly_series.coords:
+        raise ValueError("Anomaly series must include a 'time' coordinate.")
+
+    fig, ax = plt.subplots(figsize=(10.5, 4.8))
+    ax.axhline(0.0, color="black", linewidth=1.0, alpha=0.7)
+    ax.plot(
+        anomaly_series["time"].values,
+        anomaly_series.values,
+        color="#1f4e79",
+        linewidth=2.0,
+        label="Regional anomaly",
+    )
+
+    if drought_period is not None:
+        start, end = pd.Timestamp(drought_period[0]), pd.Timestamp(drought_period[1])
+        ax.axvspan(start, end, color="#d1495b", alpha=0.2, label="Drought period")
+    if flood_period is not None:
+        start, end = pd.Timestamp(flood_period[0]), pd.Timestamp(flood_period[1])
+        ax.axvspan(start, end, color="#2a9d8f", alpha=0.2, label="Flood period")
+
+    ax.set_title(title or "CHIRPS precipitation anomaly")
+    ax.set_xlabel("Date")
+    ax.set_ylabel(ylabel)
+    ax.grid(alpha=0.25, linestyle="--", linewidth=0.7)
+    ax.legend(loc="best")
     fig.tight_layout()
     return fig, ax
 

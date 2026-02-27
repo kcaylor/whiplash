@@ -1,54 +1,124 @@
-east_africa_2010:
-  lat_min: -2.0
-  lat_max: 2.0
-  lon_min: 36.0
-  lon_max: 40.0
-  description: "Horn of Africa drought-flood transition region"
-  events:
-    - name: "2010-2011 drought to flood sequence"
-      drought_start: "2010-07-01"
-      flood_start: "2011-10-01"
+metadata:
+  version: "1.0.0"
+  created: "2026-02-27"
+  last_updated: "2026-02-27"
+  curator: "Whiplash Project"
 
-southern_africa_2015:
-  lat_min: -23.0
-  lat_max: -19.0
-  lon_min: 26.0
-  lon_max: 30.0
-  description: "Southern Africa El Nino drought region"
-  events:
-    - name: "2015-2016 drought event"
-      drought_start: "2015-09-01"
-      flood_start: "2017-01-01"
+events:
+  - name: "East Africa 2010-2011"
+    id: "east_africa_2010_2011"
+    region:
+      lat_min: -2.0
+      lat_max: 6.0
+      lon_min: 38.0
+      lon_max: 48.0
+      description: "Horn of Africa with southern Somalia agricultural hotspot focus"
+    drought_period: ["2010-10-01", "2011-06-30"]
+    flood_period: ["2011-10-01", "2011-12-31"]
+    transition_window: ["2011-07-01", "2011-11-30"]
+    peak_drought_date: "2011-06-15"
+    peak_flood_date: "2011-11-01"
+    climate_drivers:
+      - "La Nina (2010-2012)"
+      - "Negative Indian Ocean Dipole"
+    references:
+      - citation: "Lott et al. (2013). Can the 2011 East African drought be attributed to human-induced climate change? Geophysical Research Letters."
+        url: "https://doi.org/10.1002/grl.50235"
+        type: "peer-reviewed"
+      - citation: "FSNAU/FEWS NET (2013). Mortality among populations of southern and central Somalia affected by severe food insecurity and famine during 2010-2012."
+        url: "https://reliefweb.int/report/somalia/mortality-among-populations-southern-and-central-somalia-affected-severe-food"
+        type: "agency-report"
+      - citation: "Funk et al. (2014). Predicting East African spring droughts using Pacific and Indian Ocean sea surface temperature indices. Hydrology and Earth System Sciences."
+        url: "https://doi.org/10.5194/hess-18-4965-2014"
+        type: "peer-reviewed"
+    agricultural_impact:
+      narrative: "Three failed rainy seasons caused severe crop failure and widespread livestock mortality across southern Somalia and neighboring zones. The sequence culminated in famine declaration in July 2011, followed by destructive flooding during the 2011 Deyr rains that further damaged agricultural recovery."
+      crops_affected:
+        - "maize"
+        - "sorghum"
+        - "cowpea"
+      yield_loss: "Near-total crop failure in core famine-affected districts"
+      ipc_phase: 5
+      population_affected: 13000000
+    normal_comparison:
+      year: 2013
+      justification: "Selected as a typical rainfall year for the same region; FEWS NET seasonal reporting and EM-DAT records do not document a regional-scale drought-flood compound disaster in this window."
 
-sahel_2012:
-  lat_min: 12.0
-  lat_max: 16.0
-  lon_min: -2.0
-  lon_max: 2.0
-  description: "Central Sahel flood corridor crossing prime meridian"
-  events:
-    - name: "2012 Sahel flooding"
-      drought_start: "2011-10-01"
-      flood_start: "2012-07-01"
+  - name: "Southern Africa 2015-2017"
+    id: "southern_africa_2015_2017"
+    region:
+      lat_min: -24.0
+      lat_max: -15.0
+      lon_min: 26.0
+      lon_max: 36.0
+      description: "Limpopo-Zambezi corridor spanning southern Mozambique, Zimbabwe, and Malawi"
+    drought_period: ["2015-10-01", "2016-06-30"]
+    flood_period: ["2017-01-01", "2017-03-31"]
+    transition_window: ["2016-07-01", "2017-02-28"]
+    peak_drought_date: "2016-01-15"
+    peak_flood_date: "2017-02-17"
+    climate_drivers:
+      - "Strong El Nino (2015-2016)"
+      - "ENSO transition toward La Nina"
+    references:
+      - citation: "Cuthbert et al. (2019). The El Nino event of 2015-2016: climate anomalies and their impact on groundwater resources in East and Southern Africa. Hydrology and Earth System Sciences."
+        url: "https://doi.org/10.5194/hess-23-1751-2019"
+        type: "peer-reviewed"
+      - citation: "FEWS NET (2016). Illustrating the extent and severity of the 2015-16 drought in Southern Africa. Special report."
+        url: "https://fews.net/southern-africa/special-report/march-2016"
+        type: "agency-report"
+      - citation: "Banze et al. (2024). Prolonged drought periods over the last four decades increase flood intensity in southern Africa. Science of The Total Environment."
+        url: "https://doi.org/10.1016/j.scitotenv.2024.171767"
+        type: "peer-reviewed"
+    agricultural_impact:
+      narrative: "The El Nino drought sharply reduced rainfed production, with major maize losses documented in Zimbabwe and Malawi. Subsequent wet-season reversal and Cyclone Dineo flooding in early 2017 damaged fields and infrastructure during recovery, compounding food insecurity."
+      crops_affected:
+        - "maize"
+        - "sorghum"
+        - "groundnut"
+        - "tobacco"
+      yield_loss: "-70% maize (Zimbabwe), -42% maize (Malawi)"
+      ipc_phase: 4
+      population_affected: 40000000
+    normal_comparison:
+      year: 2014
+      justification: "Chosen as a baseline season with no major region-wide compound drought-to-flood event in FEWS NET and EM-DAT documentation for the selected bounding box."
 
-horn_2011:
-  lat_min: 6.0
-  lat_max: 10.0
-  lon_min: 42.0
-  lon_max: 46.0
-  description: "Greater Horn of Africa drought hotspot"
-  events:
-    - name: "2011 Horn of Africa drought"
-      drought_start: "2010-10-01"
-      flood_start: "2012-04-01"
-
-zambezi_2019:
-  lat_min: -18.0
-  lat_max: -14.0
-  lon_min: 27.0
-  lon_max: 31.0
-  description: "Zambezi basin flood recovery region"
-  events:
-    - name: "2019 cyclone-driven flood"
-      drought_start: "2018-10-01"
-      flood_start: "2019-03-01"
+  - name: "East Africa 2019-2020"
+    id: "east_africa_2019_2020"
+    region:
+      lat_min: -2.0
+      lat_max: 10.0
+      lon_min: 36.0
+      lon_max: 48.0
+      description: "Greater Horn of Africa with Somalia-Kenya-Ethiopia flood and locust impact corridor"
+    drought_period: ["2019-03-01", "2019-06-30"]
+    flood_period: ["2019-10-01", "2020-01-31"]
+    transition_window: ["2019-06-01", "2019-10-31"]
+    peak_drought_date: "2019-05-15"
+    peak_flood_date: "2019-11-15"
+    climate_drivers:
+      - "Strong positive Indian Ocean Dipole"
+    references:
+      - citation: "Wainwright et al. (2021). Extreme rainfall in East Africa, October 2019-January 2020 and context under future climate change. Weather."
+        url: "https://doi.org/10.1002/wea.3824"
+        type: "peer-reviewed"
+      - citation: "FEWS NET (2020). 2019 Short Rains in East Africa among the wettest on historical record. Special report."
+        url: "https://fews.net/east-africa/special-report/january-2020"
+        type: "agency-report"
+      - citation: "World Weather Attribution (2019). Compounding natural hazards and high vulnerability led to severe impacts from Horn of Africa flooding."
+        url: "https://doi.org/10.25561/108015"
+        type: "database"
+    agricultural_impact:
+      narrative: "Poor 2019 long rains were followed by extreme OND flooding that damaged cropland and displaced rural households in Somalia, Kenya, and Ethiopia. Persistently wet conditions also amplified the desert locust outbreak, creating a prolonged agricultural shock through 2020."
+      crops_affected:
+        - "maize"
+        - "sorghum"
+        - "beans"
+        - "teff"
+      yield_loss: "Substantial flood and locust losses; 73,000 ha cropland damaged by floods"
+      ipc_phase: 3
+      population_affected: 3400000
+    normal_comparison:
+      year: 2018
+      justification: "Used as a pre-event baseline without documented region-wide compound drought-flood disaster in FEWS NET and EM-DAT records for this domain."
