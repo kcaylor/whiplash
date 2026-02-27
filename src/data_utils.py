@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
+import requests
 import xarray as xr
 import yaml
 
@@ -22,6 +23,8 @@ DEFAULT_SOIL_MOISTURE_VARIABLES = [
 ]
 
 RETRY_BACKOFF_SECONDS = (30, 60, 120)
+CHIRPS_V3_MONTHLY_BASE_URL = "https://data.chc.ucsb.edu/products/CHIRPS/v3.0/monthly/global/netcdf/by_year"
+CHIRPS_V3_FILE_TEMPLATE = "chirps-v3.0.{year}.monthly.nc"
 
 
 def _load_yaml(config_path: str | Path) -> Any:
@@ -126,6 +129,34 @@ def _netcdf_write_options() -> tuple[dict[str, Any], bool]:
             return {"engine": "h5netcdf", "format": "NETCDF4"}, True
         except Exception:
             return {"engine": "scipy", "format": "NETCDF3_64BIT"}, False
+
+
+def _download_file(url: str, destination: Path, timeout: int = 120) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = destination.with_suffix(destination.suffix + ".tmp")
+    with requests.get(url, stream=True, timeout=timeout) as response:
+        response.raise_for_status()
+        with tmp_path.open("wb") as handle:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    handle.write(chunk)
+    tmp_path.replace(destination)
+    return destination
+
+
+def _select_precip_var(ds: xr.Dataset) -> str:
+    candidate_names = (
+        "precip",
+        "precipitation",
+        "chirps",
+        "CHIRPS",
+    )
+    for name in candidate_names:
+        if name in ds.data_vars:
+            return name
+    if len(ds.data_vars) == 1:
+        return next(iter(ds.data_vars))
+    raise KeyError("Unable to infer CHIRPS precipitation variable name.")
 
 
 def authenticate_earthdata() -> bool:
@@ -421,6 +452,193 @@ def compute_regional_mean(da: xr.DataArray, weights: str | xr.DataArray = "cosin
     return mean_ts
 
 
+def download_chirps_monthly(
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    start_year: int,
+    end_year: int,
+    output_path: str | Path,
+    base_url: str = CHIRPS_V3_MONTHLY_BASE_URL,
+    timeout: int = 120,
+    overwrite: bool = False,
+    keep_yearly_files: bool = False,
+) -> Path:
+    """Download CHIRPS monthly precipitation and save a regional subset to NetCDF.
+
+    Args:
+        lat_min: Southern latitude bound.
+        lat_max: Northern latitude bound.
+        lon_min: Western longitude bound.
+        lon_max: Eastern longitude bound.
+        start_year: First calendar year to include.
+        end_year: Last calendar year to include.
+        output_path: NetCDF path for the merged regional monthly dataset.
+        base_url: CHIRPS by-year NetCDF base URL.
+        timeout: Per-request timeout in seconds.
+        overwrite: Overwrite the output dataset when it already exists.
+        keep_yearly_files: Preserve downloaded by-year files for reuse.
+
+    Returns:
+        Path to the written regional CHIRPS NetCDF.
+    """
+    if end_year < start_year:
+        raise ValueError("end_year must be greater than or equal to start_year.")
+    if lat_max <= lat_min:
+        raise ValueError("lat_max must be greater than lat_min.")
+    if lon_max <= lon_min:
+        raise ValueError("lon_max must be greater than lon_min.")
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists() and not overwrite:
+        return out_path
+
+    yearly_cache_dir = out_path.parent / "_yearly_cache"
+    yearly_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    subset_frames: list[xr.Dataset] = []
+    for year in range(int(start_year), int(end_year) + 1):
+        filename = CHIRPS_V3_FILE_TEMPLATE.format(year=year)
+        url = f"{base_url}/{filename}"
+        cached_file = yearly_cache_dir / filename
+        if not cached_file.exists():
+            print(f"Downloading CHIRPS monthly file for {year}...")
+            _download_file(url, cached_file, timeout=timeout)
+        else:
+            print(f"Using cached CHIRPS monthly file for {year}.")
+
+        ds_year = xr.open_dataset(cached_file)
+        try:
+            precip_name = _select_precip_var(ds_year)
+            lat_name = "lat" if "lat" in ds_year.coords else "latitude"
+            lon_name = "lon" if "lon" in ds_year.coords else "longitude"
+            if lat_name not in ds_year.coords or lon_name not in ds_year.coords:
+                raise ValueError(f"CHIRPS file {cached_file} is missing latitude/longitude coordinates.")
+
+            lat_values = ds_year[lat_name]
+            lat_slice = (
+                slice(float(lat_max), float(lat_min))
+                if float(lat_values[0]) > float(lat_values[-1])
+                else slice(float(lat_min), float(lat_max))
+            )
+            subset = ds_year[[precip_name]].sel({lat_name: lat_slice, lon_name: slice(float(lon_min), float(lon_max))})
+            rename_coords: dict[str, str] = {}
+            if lat_name != "lat":
+                rename_coords[lat_name] = "lat"
+            if lon_name != "lon":
+                rename_coords[lon_name] = "lon"
+            if rename_coords:
+                subset = subset.rename(rename_coords)
+            if "time" not in subset.coords:
+                raise ValueError(f"CHIRPS file {cached_file} is missing 'time' coordinate.")
+            subset = subset.load()
+            if precip_name != "precip":
+                subset = subset.rename({precip_name: "precip"})
+            subset_frames.append(subset)
+            print(f"Extracted regional subset for {year}.")
+        finally:
+            ds_year.close()
+            if not keep_yearly_files and cached_file.exists():
+                cached_file.unlink()
+
+    if not subset_frames:
+        raise ValueError("No CHIRPS data was loaded for the requested range.")
+
+    merged = xr.concat(subset_frames, dim="time").sortby("time")
+    merged.attrs.update(
+        {
+            "source": "CHIRPS v3.0 monthly",
+            "source_url": base_url,
+            "history": (
+                f"{datetime.now(timezone.utc).isoformat()} - "
+                f"Subset lat=[{lat_min}, {lat_max}] lon=[{lon_min}, {lon_max}]"
+            ),
+        }
+    )
+    merged["precip"].attrs.setdefault("units", "mm/month")
+    merged["precip"].attrs.setdefault("long_name", "CHIRPS monthly precipitation")
+
+    netcdf_opts, supports_compression = _netcdf_write_options()
+    encoding: dict[str, dict[str, Any]] = (
+        {"precip": {"zlib": True, "complevel": 4, "dtype": "float32"}}
+        if supports_compression
+        else {"precip": {"dtype": "float32"}}
+    )
+    merged.to_netcdf(out_path, encoding=encoding, **netcdf_opts)
+    return out_path
+
+
+def compute_precipitation_anomaly(
+    data: xr.Dataset | xr.DataArray,
+    variable: str | None = None,
+    climatology_years: tuple[int, int] = (1991, 2020),
+) -> xr.DataArray:
+    """Compute monthly precipitation anomalies relative to a climatology baseline.
+
+    Args:
+        data: Dataset/DataArray with `time` and precipitation values.
+        variable: Optional variable name when `data` is a Dataset.
+        climatology_years: Inclusive baseline years.
+
+    Returns:
+        DataArray of monthly anomalies (`precip_anomaly`).
+    """
+    if isinstance(data, xr.Dataset):
+        var_name = variable or _select_precip_var(data)
+        da = data[var_name]
+    else:
+        da = data
+
+    if "time" not in da.coords:
+        raise ValueError("Input precipitation data must include a 'time' coordinate.")
+
+    clim_start, clim_end = climatology_years
+    climatology_period = da.sel(time=slice(f"{clim_start}-01-01", f"{clim_end}-12-31"))
+    if climatology_period.sizes.get("time", 0) == 0:
+        climatology_period = da
+
+    monthly_climatology = climatology_period.groupby("time.month").mean("time", skipna=True)
+    anomaly = da.groupby("time.month") - monthly_climatology
+    anomaly = anomaly.rename("precip_anomaly")
+    anomaly.attrs.update(
+        {
+            "long_name": f"Monthly precipitation anomaly ({clim_start}-{clim_end} baseline)",
+            "units": da.attrs.get("units", "mm/month"),
+            "climatology_years": f"{clim_start}-{clim_end}",
+        }
+    )
+    return anomaly
+
+
+def extract_regional_timeseries(
+    data: xr.Dataset | xr.DataArray,
+    variable: str | None = None,
+    weights: str | xr.DataArray = "cosine",
+) -> xr.DataArray:
+    """Extract area-weighted regional precipitation series from gridded data.
+
+    Args:
+        data: Dataset/DataArray containing `lat` and `lon`.
+        variable: Optional variable name when `data` is a Dataset.
+        weights: Weighting method (`cosine`) or explicit weights DataArray.
+
+    Returns:
+        Weighted regional mean time series.
+    """
+    if isinstance(data, xr.Dataset):
+        var_name = variable or _select_precip_var(data)
+        da = data[var_name]
+    else:
+        da = data
+
+    regional = compute_regional_mean(da, weights=weights)
+    regional.name = "regional_precipitation"
+    regional.attrs.update(da.attrs)
+    return regional
+
+
 def detect_gaps(da: xr.DataArray, expected_freq: str = "10D") -> list[dict]:
     """Detect temporal gaps in a time series.
 
@@ -708,9 +926,47 @@ def load_region_config(config_path: str | Path) -> dict[str, dict]:
         raise ValueError("Region config must be a non-empty mapping.")
 
     regions: dict[str, dict] = {}
+
+    # New catalog schema: {"metadata": ..., "events": [{id, region, ...}, ...]}
+    if isinstance(payload.get("events"), list):
+        for event in payload["events"]:
+            if not isinstance(event, dict):
+                raise ValueError("Each event in catalog schema must be a mapping.")
+            event_id = str(event.get("id", "")).strip()
+            if not event_id:
+                raise ValueError("Each event must include a non-empty 'id'.")
+
+            region_config = event.get("region")
+            if not isinstance(region_config, dict):
+                raise ValueError(f"Event '{event_id}' is missing a valid 'region' mapping.")
+
+            _require_region_keys(event_id, region_config)
+            lat_min = float(region_config["lat_min"])
+            lat_max = float(region_config["lat_max"])
+            lon_min = float(region_config["lon_min"])
+            lon_max = float(region_config["lon_max"])
+
+            if lat_max <= lat_min:
+                raise ValueError(f"Region '{event_id}' has invalid latitude bounds.")
+            if lon_max == lon_min:
+                raise ValueError(f"Region '{event_id}' has zero-width longitude bounds.")
+            if not (-90.0 <= lat_min <= 90.0 and -90.0 <= lat_max <= 90.0):
+                raise ValueError(f"Region '{event_id}' latitude must be within [-90, 90].")
+            if not (-180.0 <= lon_min <= 180.0 and -180.0 <= lon_max <= 180.0):
+                raise ValueError(f"Region '{event_id}' longitude must be within [-180, 180].")
+
+            region_data = dict(region_config)
+            region_data["name"] = event_id
+            region_data["event_name"] = event.get("name", event_id)
+            regions[event_id] = region_data
+        return regions
+
+    # Legacy schema: top-level region mapping.
     for region_name, region_config in payload.items():
         if not isinstance(region_config, dict):
             raise ValueError(f"Region '{region_name}' must map to a dictionary.")
+        if region_name == "metadata":
+            continue
         _require_region_keys(region_name, region_config)
 
         lat_min = float(region_config["lat_min"])

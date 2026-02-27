@@ -11,6 +11,7 @@ build/
 data/raw/
 data/processed/
 data/external/
+data/external/chirps/*.nc
 *.nc
 *.nc4
 *.h5
