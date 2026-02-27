@@ -1,0 +1,54 @@
+east_africa_2010:
+  lat_min: -2.0
+  lat_max: 2.0
+  lon_min: 36.0
+  lon_max: 40.0
+  description: "Horn of Africa drought-flood transition region"
+  events:
+    - name: "2010-2011 drought to flood sequence"
+      drought_start: "2010-07-01"
+      flood_start: "2011-10-01"
+
+southern_africa_2015:
+  lat_min: -23.0
+  lat_max: -19.0
+  lon_min: 26.0
+  lon_max: 30.0
+  description: "Southern Africa El Nino drought region"
+  events:
+    - name: "2015-2016 drought event"
+      drought_start: "2015-09-01"
+      flood_start: "2017-01-01"
+
+sahel_2012:
+  lat_min: 12.0
+  lat_max: 16.0
+  lon_min: -2.0
+  lon_max: 2.0
+  description: "Central Sahel flood corridor crossing prime meridian"
+  events:
+    - name: "2012 Sahel flooding"
+      drought_start: "2011-10-01"
+      flood_start: "2012-07-01"
+
+horn_2011:
+  lat_min: 6.0
+  lat_max: 10.0
+  lon_min: 42.0
+  lon_max: 46.0
+  description: "Greater Horn of Africa drought hotspot"
+  events:
+    - name: "2011 Horn of Africa drought"
+      drought_start: "2010-10-01"
+      flood_start: "2012-04-01"
+
+zambezi_2019:
+  lat_min: -18.0
+  lat_max: -14.0
+  lon_min: 27.0
+  lon_max: 31.0
+  description: "Zambezi basin flood recovery region"
+  events:
+    - name: "2019 cyclone-driven flood"
+      drought_start: "2018-10-01"
+      flood_start: "2019-03-01"

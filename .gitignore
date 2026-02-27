@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Data artifacts
+data/raw/
+data/processed/
+data/external/
+*.nc
+*.nc4
+*.h5
+
+# Environment and local config
+.env
+.env*
+
+# Test and notebook outputs
+.pytest_cache/
+.ipynb_checkpoints/
+coverage/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
+.vscode/
+.idea/
+
+# Logs
+*.log
