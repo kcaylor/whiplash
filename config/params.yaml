@@ -1,0 +1,21 @@
+data_acquisition:
+  date_start: "2001-01-01"
+  date_end: "2024-12-31"
+  variables:
+    - SoilMoi0_10cm_inst
+    - SoilMoi10_40cm_inst
+    - SoilMoi40_100cm_inst
+    - SoilMoi100_200cm_inst
+
+processing:
+  compute_rootzone: true
+  interpolate_gaps: true
+  max_gap_days: 20
+
+output:
+  output_spatial: true
+  output_figures: true
+  figure_dpi: 300
+  figure_formats:
+    - png
+    - pdf
