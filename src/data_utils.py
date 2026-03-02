@@ -452,6 +452,151 @@ def compute_regional_mean(da: xr.DataArray, weights: str | xr.DataArray = "cosin
     return mean_ts
 
 
+def download_gldas_monthly_pet(
+    region_config: dict,
+    date_range: tuple[str, str],
+    output_path: str | Path,
+) -> Path:
+    """Download and process GLDAS monthly PET into a regional mm/month series.
+
+    Args:
+        region_config: Region dictionary with lat/lon bounds.
+        date_range: Inclusive start/end date strings (`YYYY-MM-DD`).
+        output_path: Output NetCDF path for regional PET.
+
+    Returns:
+        Path to the written regional PET NetCDF.
+    """
+    _require_region_keys(region_config.get("name", "region"), region_config)
+    try:
+        import earthaccess
+    except Exception as exc:
+        raise ConnectionError(f"earthaccess is required for downloading: {exc}") from exc
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        return out_path
+
+    if not authenticate_earthdata():
+        raise ConnectionError("Unable to authenticate with NASA Earthdata.")
+
+    temporal = tuple(date_range)
+    all_granules: dict[str, Any] = {}
+    for bbox in _iter_bbox_queries(region_config):
+        found = earthaccess.search_data(
+            short_name="GLDAS_NOAH025_M",
+            version="2.1",
+            temporal=temporal,
+            bounding_box=bbox,
+        )
+        for granule in found:
+            gid = _granule_id(granule)
+            all_granules[gid] = granule
+
+    if not all_granules:
+        raise ValueError("No GLDAS monthly granules found for requested domain and period.")
+
+    cache_dir = out_path.parent / "_gldas_pet_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    for gid, granule in sorted(all_granules.items()):
+        for attempt, wait_seconds in enumerate(RETRY_BACKOFF_SECONDS, start=1):
+            try:
+                earthaccess.download([granule], cache_dir)
+                break
+            except Exception as exc:
+                if attempt == len(RETRY_BACKOFF_SECONDS):
+                    raise ConnectionError(f"Failed downloading GLDAS PET granule '{gid}': {exc}") from exc
+                time.sleep(wait_seconds)
+
+    files = sorted(cache_dir.glob("*.nc*"))
+    if not files:
+        raise ValueError("GLDAS PET download produced no NetCDF files.")
+
+    pet_series: list[xr.DataArray] = []
+    lat_min = float(region_config["lat_min"])
+    lat_max = float(region_config["lat_max"])
+    lon_min = float(region_config["lon_min"])
+    lon_max = float(region_config["lon_max"])
+
+    for file_path in files:
+        ds = xr.open_dataset(file_path)
+        try:
+            pet_name = "PotEvap_tavg"
+            if pet_name not in ds.data_vars:
+                candidates = [name for name in ds.data_vars if "PotEvap" in name and "tavg" in name]
+                if not candidates:
+                    continue
+                pet_name = candidates[0]
+
+            lat_name = "lat" if "lat" in ds.coords else "latitude"
+            lon_name = "lon" if "lon" in ds.coords else "longitude"
+            if lat_name not in ds.coords or lon_name not in ds.coords:
+                continue
+
+            lat_values = ds[lat_name]
+            lat_slice = (
+                slice(lat_max, lat_min)
+                if float(lat_values[0]) > float(lat_values[-1])
+                else slice(lat_min, lat_max)
+            )
+            subset = ds[[pet_name]].sel({lat_name: lat_slice, lon_name: slice(lon_min, lon_max)})
+            rename_map = {}
+            if lat_name != "lat":
+                rename_map[lat_name] = "lat"
+            if lon_name != "lon":
+                rename_map[lon_name] = "lon"
+            if rename_map:
+                subset = subset.rename(rename_map)
+
+            pet_wm2 = subset[pet_name]
+            pet_regional = compute_regional_mean(pet_wm2).load()
+
+            time_index = pd.DatetimeIndex(pet_regional["time"].values).tz_localize(None)
+            seconds = xr.DataArray(
+                time_index.days_in_month.astype(float) * 86400.0,
+                coords={"time": pet_regional["time"]},
+                dims=("time",),
+            )
+            # W/m^2 * seconds -> J/m^2; divide latent heat (J/kg) and multiply by 1000 for mm.
+            pet_mm = pet_regional * seconds / 2.45e6 * 1000.0
+            pet_mm = pet_mm.rename("pet_mm_monthly")
+            pet_mm.attrs.update(
+                {
+                    "long_name": "Potential evapotranspiration",
+                    "units": "mm/month",
+                    "source_variable": pet_name,
+                }
+            )
+            pet_series.append(pet_mm)
+        finally:
+            ds.close()
+
+    if not pet_series:
+        raise ValueError("No PotEvap_tavg data were extracted from downloaded granules.")
+
+    merged = xr.concat(pet_series, dim="time").sortby("time")
+    merged = merged.groupby("time").mean("time", skipna=True)
+    output_ds = xr.Dataset({"pet_mm_monthly": merged})
+    output_ds.attrs.update(
+        {
+            "source": "GLDAS_NOAH025_M v2.1",
+            "history": (
+                f"{datetime.now(timezone.utc).isoformat()} - "
+                f"Regional PET subset lat=[{lat_min}, {lat_max}] lon=[{lon_min}, {lon_max}]"
+            ),
+        }
+    )
+
+    netcdf_opts, supports_compression = _netcdf_write_options()
+    encoding: dict[str, dict[str, Any]] = {"pet_mm_monthly": {"dtype": "float32"}}
+    if supports_compression:
+        encoding["pet_mm_monthly"].update({"zlib": True, "complevel": 4})
+    output_ds.to_netcdf(out_path, encoding=encoding, **netcdf_opts)
+    return out_path
+
+
 def download_chirps_monthly(
     lat_min: float,
     lat_max: float,

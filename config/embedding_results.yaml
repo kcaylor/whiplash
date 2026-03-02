@@ -1,5 +1,5 @@
 metadata:
-  created: '2026-02-26'
+  created: '2026-03-02'
   source_data: GLDAS-2.1 dekadal rootzone_sm_mean
   variable: rootzone_sm_mean
   cross_validation: lib=pred with exclusionRadius=1

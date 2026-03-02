@@ -548,6 +548,266 @@ def plot_speed_profile_polar(
     return fig, ax
 
 
+def _align_series_to_time(
+    series: pd.Series,
+    target_time: pd.DatetimeIndex,
+    tolerance: str = "31D",
+) -> pd.Series:
+    src = pd.Series(series).copy()
+    if not isinstance(src.index, pd.DatetimeIndex):
+        raise ValueError("Input series must use a DatetimeIndex.")
+    src.index = pd.DatetimeIndex(src.index).tz_localize(None)
+    tgt = pd.DatetimeIndex(target_time).tz_localize(None)
+    return src.reindex(tgt, method="nearest", tolerance=pd.Timedelta(tolerance))
+
+
+def plot_method_comparison_dashboard(
+    sm_ts: xr.DataArray,
+    spi_series: pd.Series,
+    percentile_values: pd.Series,
+    whiplash_ts: xr.DataArray | xr.Dataset,
+    classifications: dict[str, pd.Series],
+    event: dict,
+    title: str | None = None,
+) -> tuple[plt.Figure, list[plt.Axes]]:
+    """Generate the 5-panel benchmark comparison dashboard."""
+    if "time" not in sm_ts.coords:
+        raise ValueError("sm_ts must include a 'time' coordinate.")
+
+    sm_time = pd.DatetimeIndex(sm_ts["time"].values).tz_localize(None)
+    sm_vals = np.asarray(sm_ts.values, dtype=float)
+    spi_aligned = _align_series_to_time(spi_series, sm_time, tolerance="40D")
+    pct_aligned = _align_series_to_time(percentile_values, sm_time, tolerance="20D")
+
+    if isinstance(whiplash_ts, xr.Dataset):
+        if "whiplash_index" not in whiplash_ts:
+            raise ValueError("whiplash_ts dataset must include 'whiplash_index'.")
+        whiplash_series = pd.Series(
+            np.asarray(whiplash_ts["whiplash_index"].values, dtype=float),
+            index=pd.DatetimeIndex(whiplash_ts["time"].values).tz_localize(None),
+        )
+    else:
+        whiplash_series = pd.Series(
+            np.asarray(whiplash_ts.values, dtype=float),
+            index=pd.DatetimeIndex(whiplash_ts["time"].values).tz_localize(None),
+        )
+    whiplash_aligned = _align_series_to_time(whiplash_series, sm_time, tolerance="20D")
+
+    wh_mean = whiplash_aligned.rolling(window=9, min_periods=3).mean()
+    wh_std = whiplash_aligned.rolling(window=9, min_periods=3).std()
+    wh_2sigma = wh_mean + 2.0 * wh_std
+
+    drought_start = pd.Timestamp(event["drought_period"][0]).tz_localize(None)
+    drought_end = pd.Timestamp(event["drought_period"][1]).tz_localize(None)
+    flood_start = pd.Timestamp(event["flood_period"][0]).tz_localize(None)
+    flood_end = pd.Timestamp(event["flood_period"][1]).tz_localize(None)
+
+    fig, axes_arr = plt.subplots(
+        5,
+        1,
+        figsize=(12.0, 10.8),
+        sharex=True,
+        constrained_layout=True,
+        gridspec_kw={"hspace": 0.08},
+    )
+    axes: list[plt.Axes] = list(axes_arr)
+
+    for ax in axes[:4]:
+        ax.axvspan(drought_start, drought_end, color="#d1495b", alpha=0.14)
+        ax.axvspan(flood_start, flood_end, color="#2a9d8f", alpha=0.14)
+
+    axes[0].plot(sm_time, sm_vals, color="#003f5c", linewidth=1.8)
+    axes[0].set_ylabel("SM")
+    axes[0].set_title("Soil Moisture")
+    axes[0].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+
+    spi_vals = spi_aligned.values.astype(float)
+    axes[1].plot(sm_time, spi_vals, color="#1f4e79", linewidth=1.6)
+    axes[1].axhline(-1.0, color="#d1495b", alpha=0.8, linewidth=1.0, linestyle="--")
+    axes[1].axhline(1.0, color="#2a9d8f", alpha=0.8, linewidth=1.0, linestyle="--")
+    axes[1].fill_between(sm_time, spi_vals, -1.0, where=spi_vals < -1.0, color="#d1495b", alpha=0.25)
+    axes[1].fill_between(sm_time, spi_vals, 1.0, where=spi_vals > 1.0, color="#2a9d8f", alpha=0.25)
+    axes[1].set_ylabel("SPI-3")
+    axes[1].set_title("SPI")
+    axes[1].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+
+    pct_vals = pct_aligned.values.astype(float)
+    axes[2].plot(sm_time, pct_vals, color="#457b9d", linewidth=1.5)
+    axes[2].axhline(10.0, color="#d1495b", linewidth=1.0, linestyle="--", alpha=0.8)
+    axes[2].axhline(90.0, color="#2a9d8f", linewidth=1.0, linestyle="--", alpha=0.8)
+    axes[2].fill_between(sm_time, pct_vals, 10.0, where=pct_vals < 10.0, color="#d1495b", alpha=0.22)
+    axes[2].fill_between(sm_time, pct_vals, 90.0, where=pct_vals > 90.0, color="#2a9d8f", alpha=0.22)
+    axes[2].set_ylabel("Percentile")
+    axes[2].set_title("SM Percentile")
+    axes[2].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+
+    wh_vals = whiplash_aligned.values.astype(float)
+    th_vals = wh_2sigma.values.astype(float)
+    axes[3].plot(sm_time, wh_vals, color="#e63946", linewidth=1.6)
+    axes[3].plot(sm_time, th_vals, color="#666666", linewidth=1.1, alpha=0.8)
+    axes[3].fill_between(sm_time, th_vals, color="#cccccc", alpha=0.18)
+    axes[3].fill_between(sm_time, wh_vals, th_vals, where=wh_vals > th_vals, color="#e07b39", alpha=0.28)
+    axes[3].set_ylabel("Whiplash")
+    axes[3].set_title("Velocity Anomaly")
+    axes[3].grid(alpha=0.2, linestyle="--", linewidth=0.6)
+
+    method_names = list(classifications.keys())
+    colors = ["#1f4e79", "#d1495b", "#2a9d8f", "#e07b39", "#6c757d"]
+    bar_width = pd.Timedelta(days=8)
+    for row, method in enumerate(method_names):
+        series = classifications[method]
+        aligned = _align_series_to_time(series.astype(bool), sm_time, tolerance="20D").fillna(False).astype(bool)
+        true_times = sm_time[aligned.values]
+        if len(true_times):
+            axes[4].barh(
+                np.full(len(true_times), row, dtype=float),
+                width=np.full(len(true_times), bar_width),
+                left=true_times - (bar_width / 2),
+                height=0.72,
+                color=colors[row % len(colors)],
+                alpha=0.9,
+            )
+    axes[4].set_yticks(np.arange(len(method_names), dtype=float))
+    axes[4].set_yticklabels(method_names)
+    axes[4].set_ylabel("Method")
+    axes[4].set_xlabel("Date")
+    axes[4].set_title("Binary Detections")
+    axes[4].grid(axis="x", alpha=0.2, linestyle="--", linewidth=0.6)
+
+    fig.suptitle(title or f"{event.get('name', event.get('id', 'Event'))}: Method Comparison Dashboard")
+    return fig, axes
+
+
+def plot_seasonal_false_positive(
+    sm_ts: xr.DataArray,
+    method_detections: dict[str, pd.Series],
+    event: dict,
+    n_years: int = 5,
+    title: str | None = None,
+) -> tuple[plt.Figure, plt.Axes]:
+    """Generate the seasonal false-positive discrimination figure."""
+    if "time" not in sm_ts.coords:
+        raise ValueError("sm_ts must include a 'time' coordinate.")
+    if int(n_years) < 1:
+        raise ValueError("n_years must be >= 1.")
+
+    sm_time = pd.DatetimeIndex(sm_ts["time"].values).tz_localize(None)
+    sm_vals = np.asarray(sm_ts.values, dtype=float)
+
+    event_year = pd.Timestamp(event["flood_period"][0]).year
+    half_span = int(n_years) // 2
+    start_year = event_year - half_span
+    end_year = start_year + int(n_years) - 1
+    start = pd.Timestamp(f"{start_year}-01-01")
+    end = pd.Timestamp(f"{end_year}-12-31")
+    mask = (sm_time >= start) & (sm_time <= end)
+    if not np.any(mask):
+        raise ValueError("Requested display period has no overlap with sm_ts.")
+
+    fig, ax = plt.subplots(figsize=(11.8, 4.8), constrained_layout=True)
+    ax.plot(sm_time[mask], sm_vals[mask], color="#003f5c", linewidth=1.7, label="SM")
+
+    event_start = pd.Timestamp(f"{event_year}-01-01")
+    event_end = pd.Timestamp(f"{event_year}-12-31")
+    ax.axvspan(event_start, event_end, color="#f4a261", alpha=0.18, label="Event year")
+
+    markers = ["o", "s", "^", "D", "P", "X"]
+    colors = ["#d1495b", "#2a9d8f", "#1f4e79", "#e07b39", "#6c757d", "#6a4c93"]
+    for idx, (method, series) in enumerate(method_detections.items()):
+        aligned = _align_series_to_time(series.astype(bool), sm_time, tolerance="20D").fillna(False).astype(bool)
+        detections = mask & aligned.values
+        if not np.any(detections):
+            continue
+        ax.scatter(
+            sm_time[detections],
+            sm_vals[detections],
+            marker=markers[idx % len(markers)],
+            s=48,
+            color=colors[idx % len(colors)],
+            alpha=0.9,
+            label=method,
+            zorder=4,
+        )
+
+    ax.set_xlim(start, end)
+    ax.set_ylabel("Soil moisture")
+    ax.set_xlabel("Date")
+    ax.set_title(title or f"{event.get('name', event.get('id', 'Event'))}: Seasonal False Positive Check")
+    ax.grid(alpha=0.22, linestyle="--", linewidth=0.6)
+    ax.legend(loc="best", ncol=2)
+    return fig, ax
+
+
+def plot_detection_summary(
+    comparison_df: pd.DataFrame,
+    title: str | None = None,
+) -> tuple[plt.Figure, plt.Axes]:
+    """Generate events x methods heatmap for detection outcome and timing."""
+    required_cols = {"event_id", "method", "hit", "lead_time_dekads"}
+    if not required_cols.issubset(comparison_df.columns):
+        raise ValueError("comparison_df is missing required columns.")
+
+    events = list(pd.unique(comparison_df["event_id"]))
+    methods = list(pd.unique(comparison_df["method"]))
+    matrix = np.zeros((len(events), len(methods)), dtype=int)
+    labels = np.full((len(events), len(methods)), "", dtype=object)
+
+    event_to_idx = {event_id: idx for idx, event_id in enumerate(events)}
+    method_to_idx = {method: idx for idx, method in enumerate(methods)}
+
+    for row in comparison_df.itertuples(index=False):
+        i = event_to_idx[getattr(row, "event_id")]
+        j = method_to_idx[getattr(row, "method")]
+        hit = bool(getattr(row, "hit"))
+        lead = getattr(row, "lead_time_dekads")
+
+        if not hit:
+            code = 0  # miss
+            label = "M"
+        else:
+            lead_val = float(lead) if pd.notna(lead) else 0.0
+            if lead_val > 3.0:
+                code = 3  # early
+            elif lead_val < -3.0:
+                code = 1  # late
+            else:
+                code = 2  # on-time
+            label = f"{lead_val:.1f}"
+
+        matrix[i, j] = code
+        labels[i, j] = label
+
+    from matplotlib.colors import ListedColormap
+
+    cmap = ListedColormap(
+        [
+            "#d1495b",  # miss
+            "#f4d35e",  # late
+            "#66bb6a",  # on-time
+            "#1b5e20",  # early
+        ]
+    )
+
+    fig, ax = plt.subplots(figsize=(1.6 * max(3, len(methods)), 1.2 * max(3, len(events))), constrained_layout=True)
+    im = ax.imshow(matrix, cmap=cmap, vmin=0, vmax=3, aspect="auto")
+    _ = im
+
+    ax.set_xticks(np.arange(len(methods)))
+    ax.set_xticklabels(methods, rotation=30, ha="right")
+    ax.set_yticks(np.arange(len(events)))
+    ax.set_yticklabels(events)
+    ax.set_title(title or "Detection Summary")
+
+    for i in range(len(events)):
+        for j in range(len(methods)):
+            text_color = "white" if matrix[i, j] in (0, 3) else "black"
+            ax.text(j, i, labels[i, j], ha="center", va="center", color=text_color, fontsize=9)
+
+    ax.set_xlabel("Method")
+    ax.set_ylabel("Event")
+    return fig, ax
+
+
 def plot_skill_curves(
     skill_data: dict,
     region_id: str,
