@@ -2,13 +2,45 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import xarray as xr
+
+
+# ---------------------------------------------------------------------------
+# Synthesis style configuration (Okabe-Ito derived, colorblind-safe)
+# ---------------------------------------------------------------------------
+
+SYNTHESIS_STYLE: dict[str, Any] = {
+    "colors": {
+        "drought": "#E69F00",       # Orange — drought period shading
+        "flood": "#0072B2",         # Blue — flood period shading
+        "whiplash": "#D55E00",      # Vermillion — whiplash events
+        "normal": "#999999",        # Gray — non-event periods
+        "control_year": "#56B4E9",  # Sky blue — normal comparison year
+        "velocity_metric": "#009E73",  # Bluish green — whiplash index line
+        "conventional": "#CC79A7",  # Reddish purple — SPI/conventional
+        "timeseries": "#000000",    # Black — primary time series
+        "climatology": "#999999",   # Gray — reference lines
+    },
+    "fonts": {
+        "label_size": 9,
+        "title_size": 12,
+        "tick_size": 8,
+        "panel_label_size": 14,
+        "family": "sans-serif",
+    },
+    "lines": {
+        "primary_width": 1.0,
+        "reference_width": 0.8,
+        "reference_style": "--",
+    },
+}
 
 
 def plot_timeseries(
@@ -882,3 +914,714 @@ def save_figure(
     fig.savefig(png_path, dpi=dpi, bbox_inches="tight")
     fig.savefig(pdf_path, bbox_inches="tight")
     return png_path, pdf_path
+
+
+# ---------------------------------------------------------------------------
+# Synthesis style utilities (T004, T005)
+# ---------------------------------------------------------------------------
+
+
+def apply_synthesis_style(ax: plt.Axes) -> None:
+    """Apply consistent synthesis styling to an axes."""
+    s = SYNTHESIS_STYLE
+    ax.tick_params(labelsize=s["fonts"]["tick_size"])
+    ax.xaxis.label.set_size(s["fonts"]["label_size"])
+    ax.yaxis.label.set_size(s["fonts"]["label_size"])
+    ax.title.set_size(s["fonts"]["title_size"])
+    ax.title.set_fontfamily(s["fonts"]["family"])
+    ax.grid(False)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+
+
+def add_panel_label(
+    ax: plt.Axes,
+    label: str,
+    loc: str = "upper left",
+) -> None:
+    """Add a bold panel label (e.g. '(a)') to an axes corner."""
+    s = SYNTHESIS_STYLE
+    x, ha = (0.02, "left") if "left" in loc else (0.98, "right")
+    y, va = (0.98, "top") if "upper" in loc else (0.02, "bottom")
+    # Use fig.text for 3D axes which don't support transAxes in text()
+    from mpl_toolkits.mplot3d import Axes3D as _Axes3D
+    if isinstance(ax, _Axes3D):
+        bbox = ax.get_position()
+        fx = bbox.x0 + x * bbox.width
+        fy = bbox.y0 + y * bbox.height
+        ax.figure.text(
+            fx, fy, label,
+            fontsize=s["fonts"]["panel_label_size"],
+            fontweight="bold",
+            fontfamily=s["fonts"]["family"],
+            va=va, ha=ha,
+        )
+    else:
+        ax.text(
+            x, y, label,
+            transform=ax.transAxes,
+            fontsize=s["fonts"]["panel_label_size"],
+            fontweight="bold",
+            fontfamily=s["fonts"]["family"],
+            va=va, ha=ha,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Sub-panel renderers (T006, T007, T008)
+# ---------------------------------------------------------------------------
+
+
+def plot_attractor_3d_panel(
+    ax: plt.Axes,
+    coordinates: np.ndarray,
+    time_index: pd.DatetimeIndex,
+    highlight_periods: dict[str, tuple[str, str]] | None = None,
+    elev: float = 25.0,
+    azim: float = 135.0,
+) -> plt.Axes:
+    """Render a 3D attractor onto an existing Axes3D using synthesis colors."""
+    coords = np.asarray(coordinates, dtype=float)
+    if coords.ndim != 2 or coords.shape[1] < 3:
+        raise ValueError("coordinates must have at least 3 columns.")
+    aligned_time = _validate_time_index(time_index, coords.shape[0])
+    c = SYNTHESIS_STYLE["colors"]
+
+    # Ghost trajectory
+    ax.plot(coords[:, 0], coords[:, 1], coords[:, 2],
+            color=c["normal"], alpha=0.25, linewidth=0.6)
+
+    if highlight_periods:
+        color_map = {
+            "drought": c["whiplash"],
+            "flood": c["whiplash"],
+            "event": c["whiplash"],
+            "normal": c["control_year"],
+            "control": c["control_year"],
+        }
+        for period_name, (start, end) in highlight_periods.items():
+            mask = (aligned_time >= pd.Timestamp(start)) & (aligned_time <= pd.Timestamp(end))
+            if not np.any(mask):
+                continue
+            pc = color_map.get(period_name.lower(), c["normal"])
+            ax.plot(coords[mask, 0], coords[mask, 1], coords[mask, 2],
+                    color=pc, alpha=0.85, linewidth=2.0, label=period_name)
+    else:
+        colors = aligned_time.month.to_numpy(dtype=float)
+        ax.scatter(coords[:, 0], coords[:, 1], coords[:, 2],
+                   c=colors, cmap="twilight_shifted", s=10, alpha=0.8)
+
+    ax.set_xlabel("SM(t)", fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax.set_ylabel("SM(t-τ)", fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax.set_zlabel("SM(t-2τ)", fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax.view_init(elev=elev, azim=azim)
+    return ax
+
+
+def plot_timeseries_metrics_panel(
+    axes: list[plt.Axes],
+    sm_ts: xr.DataArray,
+    velocity_ds: xr.Dataset,
+    climatology: pd.DataFrame,
+    event: dict,
+) -> list[plt.Axes]:
+    """Render SM + speed_ratio + whiplash_index onto 3 stacked axes."""
+    c = SYNTHESIS_STYLE["colors"]
+    lw = SYNTHESIS_STYLE["lines"]["primary_width"]
+
+    sm_time = pd.DatetimeIndex(sm_ts["time"].values).tz_localize(None)
+    vel_time = pd.DatetimeIndex(velocity_ds["time"].values).tz_localize(None)
+
+    speed_ratio = pd.Series(
+        np.asarray(velocity_ds["speed_ratio"].values, dtype=float), index=vel_time
+    ).reindex(sm_time)
+    whiplash = pd.Series(
+        np.asarray(velocity_ds["whiplash_index"].values, dtype=float), index=vel_time
+    ).reindex(sm_time)
+
+    dekad = ((sm_time.month - 1) * 3 + np.where(
+        sm_time.day <= 10, 1, np.where(sm_time.day <= 20, 2, 3)
+    )).astype(int)
+    speed_mean = _map_dekad_to_series(dekad, climatology, "speed_mean")
+    speed_std = _map_dekad_to_series(dekad, climatology, "speed_std")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio_low = np.maximum((speed_mean - speed_std) / speed_mean, 0.0)
+        ratio_high = (speed_mean + speed_std) / speed_mean
+
+    drought_start = pd.Timestamp(event["drought_period"][0]).tz_localize(None)
+    drought_end = pd.Timestamp(event["drought_period"][1]).tz_localize(None)
+    flood_start = pd.Timestamp(event["flood_period"][0]).tz_localize(None)
+    flood_end = pd.Timestamp(event["flood_period"][1]).tz_localize(None)
+    center = drought_start + (flood_end - drought_start) / 2
+    x_min = center - pd.Timedelta(days=540)
+    x_max = center + pd.Timedelta(days=540)
+
+    for ax in axes:
+        ax.axvspan(drought_start, drought_end, color=c["drought"], alpha=0.15)
+        ax.axvspan(flood_start, flood_end, color=c["flood"], alpha=0.15)
+        apply_synthesis_style(ax)
+
+    # Panel 0: SM
+    axes[0].plot(sm_time, np.asarray(sm_ts.values, dtype=float),
+                 color=c["timeseries"], linewidth=lw)
+    axes[0].set_ylabel("SM", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+
+    # Panel 1: Speed ratio
+    axes[1].fill_between(sm_time, ratio_low, ratio_high,
+                         color=c["climatology"], alpha=0.25)
+    axes[1].plot(sm_time, speed_ratio.values, color=c["flood"], linewidth=lw)
+    axes[1].axhline(1.0, color="black", linewidth=0.6, alpha=0.4)
+    axes[1].set_ylabel("Speed ratio", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+
+    # Panel 2: Whiplash index
+    reversal_start = drought_end - pd.Timedelta(days=30)
+    reversal_end = flood_start + pd.Timedelta(days=30)
+    axes[2].plot(sm_time, whiplash.values, color=c["velocity_metric"], linewidth=lw)
+    axes[2].axvspan(reversal_start, reversal_end, color=c["drought"], alpha=0.12)
+    axes[2].set_ylabel("Whiplash", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    axes[2].set_xlabel("Date", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+
+    axes[0].set_xlim(x_min, x_max)
+    return axes
+
+
+def plot_detection_bar_panel(
+    ax: plt.Axes,
+    classifications: dict[str, pd.Series],
+    event: dict,
+) -> plt.Axes:
+    """Render method detection timelines as horizontal bars onto a single axis."""
+    c = SYNTHESIS_STYLE["colors"]
+    method_colors = [c["velocity_metric"], c["conventional"], c["flood"], c["drought"]]
+
+    drought_end = pd.Timestamp(event["drought_period"][1]).tz_localize(None)
+    flood_start = pd.Timestamp(event["flood_period"][0]).tz_localize(None)
+    reversal_start = drought_end - pd.Timedelta(days=30)
+    reversal_end = flood_start + pd.Timedelta(days=30)
+    ax.axvspan(reversal_start, reversal_end, color=c["drought"], alpha=0.10)
+
+    method_names = list(classifications.keys())
+    bar_width = pd.Timedelta(days=8)
+    for row, method in enumerate(method_names):
+        series = classifications[method]
+        idx = pd.DatetimeIndex(series.index).tz_localize(None)
+        true_times = idx[series.astype(bool).values]
+        if len(true_times):
+            ax.barh(
+                np.full(len(true_times), row, dtype=float),
+                width=np.full(len(true_times), bar_width),
+                left=true_times - (bar_width / 2),
+                height=0.65,
+                color=method_colors[row % len(method_colors)],
+                alpha=0.85,
+            )
+
+    ax.set_yticks(np.arange(len(method_names), dtype=float))
+    ax.set_yticklabels(method_names, fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax.set_ylabel("Method", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    apply_synthesis_style(ax)
+    return ax
+
+
+# ---------------------------------------------------------------------------
+# Narrative export utility (T009)
+# ---------------------------------------------------------------------------
+
+
+def export_narrative(
+    notebook_path: str | Path,
+    output_path: str | Path,
+    tag: str = "NARRATIVE",
+) -> Path:
+    """Extract tagged markdown cells from a Jupyter notebook and write to a .md file."""
+    nb_path = Path(notebook_path)
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(nb_path) as f:
+        nb = json.load(f)
+
+    sections: list[str] = []
+    marker = f"<!-- {tag} -->"
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") != "markdown":
+            continue
+        source = "".join(cell.get("source", []))
+        if marker in source:
+            # Strip the tag marker itself from the output
+            cleaned = source.replace(marker, "").strip()
+            if cleaned:
+                sections.append(cleaned)
+
+    narrative = "\n\n".join(sections)
+    out_path.write_text(narrative + "\n", encoding="utf-8")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Composite figure: Proof of Concept — Figure 2 (T010)
+# ---------------------------------------------------------------------------
+
+
+def plot_proof_of_concept(
+    event_bundles: dict[str, dict],
+    comparison_df: pd.DataFrame,
+) -> tuple[plt.Figure, np.ndarray]:
+    """Generate Figure 2: multi-panel proof-of-concept (rows=events, cols=attractor/metrics/detection)."""
+    from matplotlib.gridspec import GridSpec
+
+    n_events = len(event_bundles)
+    fig = plt.figure(figsize=(16.0, 5.0 * n_events))
+    gs = GridSpec(n_events, 3, figure=fig, width_ratios=[1, 1.3, 0.8],
+                  wspace=0.30, hspace=0.35)
+
+    axes = np.empty((n_events, 3), dtype=object)
+    panel_idx = 0
+
+    for row, (event_id, bundle) in enumerate(event_bundles.items()):
+        event = bundle["event"]
+        sm_ts = bundle["sm_ts"]
+        velocity_ds = bundle["velocity_ds"]
+        climatology = bundle["climatology"]
+        coordinates = bundle["coordinates"]
+        attractor_time = bundle["attractor_time"]
+        classifications = bundle.get("classifications", {})
+
+        # Column 1: 3D attractor
+        ax3d = fig.add_subplot(gs[row, 0], projection="3d")
+        drought_period = tuple(event["drought_period"])
+        flood_period = tuple(event["flood_period"])
+        normal_year = event.get("normal_comparison", {}).get("year")
+        highlight = {
+            "event": (drought_period[0], flood_period[1]),
+        }
+        if normal_year:
+            highlight["control"] = (f"{normal_year}-01-01", f"{normal_year}-12-31")
+        plot_attractor_3d_panel(ax3d, coordinates, attractor_time,
+                                highlight_periods=highlight)
+        ax3d.set_title(event.get("name", event_id),
+                       fontsize=SYNTHESIS_STYLE["fonts"]["title_size"],
+                       fontfamily=SYNTHESIS_STYLE["fonts"]["family"])
+        axes[row, 0] = ax3d
+
+        # Column 2: Time series metrics (SM, speed ratio, whiplash)
+        inner_gs = gs[row, 1].subgridspec(3, 1, hspace=0.08)
+        ts_axes = [fig.add_subplot(inner_gs[i]) for i in range(3)]
+        for i in range(2):
+            ts_axes[i].tick_params(labelbottom=False)
+        plot_timeseries_metrics_panel(ts_axes, sm_ts, velocity_ds, climatology, event)
+        axes[row, 1] = ts_axes[0]  # store reference to top axes
+
+        # Column 3: Detection bars
+        ax_det = fig.add_subplot(gs[row, 2])
+        if classifications:
+            plot_detection_bar_panel(ax_det, classifications, event)
+        else:
+            ax_det.text(0.5, 0.5, "No detection data",
+                        transform=ax_det.transAxes, ha="center", va="center",
+                        fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+            apply_synthesis_style(ax_det)
+        axes[row, 2] = ax_det
+
+        # Panel labels
+        label_base = row * 3
+        add_panel_label(ax3d, f"({chr(97 + label_base)})")
+        add_panel_label(ts_axes[0], f"({chr(97 + label_base + 1)})")
+        add_panel_label(ax_det, f"({chr(97 + label_base + 2)})")
+
+        panel_idx += 3
+
+    return fig, axes
+
+
+# ---------------------------------------------------------------------------
+# Composite figure: Conceptual Framework — Figure 1 (T012)
+# ---------------------------------------------------------------------------
+
+
+def plot_conceptual_framework(
+    event: dict,
+    sm_ts: xr.DataArray,
+    velocity_ds: xr.Dataset,
+    embedding_params: dict,
+    E_display: int = 3,
+) -> tuple[plt.Figure, dict[str, plt.Axes]]:
+    """Generate Figure 1: 3-panel conceptual framework schematic."""
+    from matplotlib.gridspec import GridSpec
+    from src.edm_core import reconstruct_attractor
+
+    c = SYNTHESIS_STYLE["colors"]
+    lw = SYNTHESIS_STYLE["lines"]["primary_width"]
+
+    fig = plt.figure(figsize=(16.0, 5.0))
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1, 1, 1], wspace=0.32)
+
+    # --- Panel (a): Annotated SM time series ---
+    ax_a = fig.add_subplot(gs[0, 0])
+    sm_time = pd.DatetimeIndex(sm_ts["time"].values).tz_localize(None)
+    sm_vals = np.asarray(sm_ts.values, dtype=float)
+
+    drought_start = pd.Timestamp(event["drought_period"][0]).tz_localize(None)
+    drought_end = pd.Timestamp(event["drought_period"][1]).tz_localize(None)
+    flood_start = pd.Timestamp(event["flood_period"][0]).tz_localize(None)
+    flood_end = pd.Timestamp(event["flood_period"][1]).tz_localize(None)
+
+    # Show 2 years around the event
+    center = drought_start + (flood_end - drought_start) / 2
+    window_start = center - pd.Timedelta(days=365)
+    window_end = center + pd.Timedelta(days=365)
+    mask = (sm_time >= window_start) & (sm_time <= window_end)
+
+    ax_a.plot(sm_time[mask], sm_vals[mask], color=c["timeseries"], linewidth=lw + 0.3)
+    ax_a.axvspan(drought_start, drought_end, color=c["drought"], alpha=0.2)
+    ax_a.axvspan(flood_start, flood_end, color=c["flood"], alpha=0.2)
+
+    # Find a normal onset (peak before drought) and the whiplash event
+    drought_mask = (sm_time >= drought_start) & (sm_time <= drought_end)
+    if np.any(drought_mask):
+        drought_min_idx = np.argmin(sm_vals[drought_mask])
+        drought_min_time = sm_time[drought_mask][drought_min_idx]
+        drought_min_val = sm_vals[drought_mask][drought_min_idx]
+        ax_a.annotate(
+            "drought\ntrough",
+            xy=(drought_min_time, drought_min_val),
+            xytext=(drought_min_time - pd.Timedelta(days=60), drought_min_val + 8),
+            arrowprops=dict(arrowstyle="->", color=c["drought"], lw=1.5),
+            fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"],
+            color=c["drought"], fontweight="bold",
+        )
+    flood_mask = (sm_time >= flood_start) & (sm_time <= flood_end)
+    if np.any(flood_mask):
+        flood_max_idx = np.argmax(sm_vals[flood_mask])
+        flood_max_time = sm_time[flood_mask][flood_max_idx]
+        flood_max_val = sm_vals[flood_mask][flood_max_idx]
+        ax_a.annotate(
+            "whiplash\nevent",
+            xy=(flood_max_time, flood_max_val),
+            xytext=(flood_max_time + pd.Timedelta(days=40), flood_max_val - 8),
+            arrowprops=dict(arrowstyle="->", color=c["whiplash"], lw=1.5),
+            fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"],
+            color=c["whiplash"], fontweight="bold",
+        )
+
+    ax_a.set_ylabel("Soil moisture (kg/m²)", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_a.set_xlabel("Date", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_a.set_title("Soil Moisture Time Series", fontsize=SYNTHESIS_STYLE["fonts"]["title_size"])
+    apply_synthesis_style(ax_a)
+    add_panel_label(ax_a, "(a)")
+
+    # --- Panel (b): 3D attractor colored by season ---
+    ax_b = fig.add_subplot(gs[0, 1], projection="3d")
+    tau = embedding_params.get("optimal_tau", 1)
+    coords, time_idx, month_idx = reconstruct_attractor(sm_ts, E=max(E_display, 3), tau=tau)
+    aligned_time = pd.DatetimeIndex(time_idx).tz_localize(None)
+
+    # Color by month
+    scatter = ax_b.scatter(
+        coords[:, 0], coords[:, 1], coords[:, 2],
+        c=month_idx, cmap="twilight_shifted", s=10, alpha=0.75,
+    )
+
+    # Highlight event trajectory
+    event_mask = (aligned_time >= drought_start) & (aligned_time <= flood_end)
+    if np.any(event_mask):
+        ax_b.plot(
+            coords[event_mask, 0], coords[event_mask, 1], coords[event_mask, 2],
+            color=c["whiplash"], linewidth=2.5, alpha=0.9, label="Event",
+        )
+
+    # Add velocity arrows at a few key points along the event trajectory
+    vel_time = pd.DatetimeIndex(velocity_ds["time"].values).tz_localize(None)
+    v_obs = velocity_ds["v_observed"].values
+    idx_map = vel_time.get_indexer(aligned_time)
+    event_indices = np.where(event_mask)[0]
+    if len(event_indices) > 4:
+        step = max(1, len(event_indices) // 5)
+        arrow_indices = event_indices[::step]
+        for ai in arrow_indices:
+            vi = idx_map[ai]
+            if vi < 0 or vi >= v_obs.shape[0]:
+                continue
+            v = v_obs[vi]
+            if v.shape[0] < 3:
+                v = np.pad(v, (0, 3 - v.shape[0]))
+            ax_b.quiver(
+                coords[ai, 0], coords[ai, 1], coords[ai, 2],
+                v[0], v[1], v[2],
+                length=0.4, normalize=False,
+                color=c["whiplash"], linewidth=1.0, alpha=0.9,
+            )
+
+    ax_b.set_xlabel("SM(t)", fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax_b.set_ylabel("SM(t-τ)", fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax_b.set_zlabel("SM(t-2τ)", fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"])
+    ax_b.set_title("Attractor Reconstruction", fontsize=SYNTHESIS_STYLE["fonts"]["title_size"])
+    ax_b.view_init(elev=25.0, azim=135.0)
+    add_panel_label(ax_b, "(b)")
+
+    # --- Panel (c): Velocity anomaly decomposition ---
+    ax_c = fig.add_subplot(gs[0, 2])
+    whiplash_vals = np.asarray(velocity_ds["whiplash_index"].values, dtype=float)
+    whiplash_series = pd.Series(whiplash_vals, index=vel_time)
+
+    # Find the peak whiplash timestep in the event window
+    event_wh = whiplash_series[(vel_time >= drought_start) & (vel_time <= flood_end)]
+    if len(event_wh) > 0:
+        peak_time = event_wh.idxmax()
+        peak_idx = np.argmin(np.abs(vel_time - peak_time))
+
+        # Show v_expected and v_observed as arrows from origin
+        v_exp = velocity_ds["v_expected"].values[peak_idx]
+        v_obs_pt = velocity_ds["v_observed"].values[peak_idx]
+        # Use first 2 components for 2D visualization
+        ve = v_exp[:2] if len(v_exp) >= 2 else np.pad(v_exp, (0, 2 - len(v_exp)))
+        vo = v_obs_pt[:2] if len(v_obs_pt) >= 2 else np.pad(v_obs_pt, (0, 2 - len(v_obs_pt)))
+
+        ax_c.annotate("", xy=ve, xytext=(0, 0),
+                       arrowprops=dict(arrowstyle="-|>", color=c["climatology"], lw=2.0))
+        ax_c.annotate("", xy=vo, xytext=(0, 0),
+                       arrowprops=dict(arrowstyle="-|>", color=c["whiplash"], lw=2.0))
+        # Delta-v arrow
+        ax_c.annotate("", xy=vo, xytext=ve,
+                       arrowprops=dict(arrowstyle="-|>", color=c["velocity_metric"],
+                                       lw=1.5, linestyle="--"))
+        ax_c.text(ve[0] * 1.08, ve[1] * 1.08, r"$\mathbf{v}_{exp}$",
+                  fontsize=SYNTHESIS_STYLE["fonts"]["label_size"], color=c["climatology"])
+        ax_c.text(vo[0] * 1.08, vo[1] * 1.08, r"$\mathbf{v}_{obs}$",
+                  fontsize=SYNTHESIS_STYLE["fonts"]["label_size"], color=c["whiplash"])
+        mid = (ve + vo) / 2
+        ax_c.text(mid[0] + 0.1, mid[1] + 0.1, r"$\Delta\mathbf{v}$",
+                  fontsize=SYNTHESIS_STYLE["fonts"]["label_size"], color=c["velocity_metric"])
+
+        # Set symmetric limits
+        all_pts = np.array([ve, vo, [0, 0]])
+        margin = np.max(np.abs(all_pts)) * 1.4
+        ax_c.set_xlim(-margin, margin)
+        ax_c.set_ylim(-margin, margin)
+    else:
+        ax_c.text(0.5, 0.5, "No event data", transform=ax_c.transAxes,
+                  ha="center", va="center")
+
+    ax_c.set_xlabel("Component 1", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_c.set_ylabel("Component 2", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_c.set_title("Velocity Anomaly", fontsize=SYNTHESIS_STYLE["fonts"]["title_size"])
+    ax_c.set_aspect("equal")
+    apply_synthesis_style(ax_c)
+
+    # Inset: whiplash metric time series
+    inset = ax_c.inset_axes([0.55, 0.05, 0.42, 0.35])
+    inset.plot(vel_time, whiplash_vals, color=c["velocity_metric"],
+               linewidth=0.7, alpha=0.8)
+    inset.axvspan(drought_start, flood_end, color=c["whiplash"], alpha=0.15)
+    inset.set_ylabel("WI", fontsize=6)
+    inset.tick_params(labelsize=5)
+    for spine in ("top", "right"):
+        inset.spines[spine].set_visible(False)
+    inset.grid(False)
+
+    add_panel_label(ax_c, "(c)")
+
+    axes_dict = {"a": ax_a, "b": ax_b, "c": ax_c}
+    return fig, axes_dict
+
+
+# ---------------------------------------------------------------------------
+# Composite figure: Seasonal Discrimination — Figure 3 (T014)
+# ---------------------------------------------------------------------------
+
+
+def plot_seasonal_discrimination(
+    event_id: str,
+    sm_ts: xr.DataArray,
+    velocity_ds: xr.Dataset,
+    spi_series: pd.Series,
+    whiplash_flags: pd.Series,
+    spi_flags: pd.Series,
+    event: dict,
+) -> tuple[plt.Figure, list[plt.Axes]]:
+    """Generate Figure 3: seasonal discrimination showing velocity vs SPI over 10+ years."""
+    from matplotlib.gridspec import GridSpec
+
+    c = SYNTHESIS_STYLE["colors"]
+    lw = SYNTHESIS_STYLE["lines"]["primary_width"]
+
+    vel_time = pd.DatetimeIndex(velocity_ds["time"].values).tz_localize(None)
+    whiplash_vals = np.asarray(velocity_ds["whiplash_index"].values, dtype=float)
+
+    spi_time = pd.DatetimeIndex(spi_series.index).tz_localize(None)
+    spi_vals = spi_series.values.astype(float)
+
+    drought_start = pd.Timestamp(event["drought_period"][0]).tz_localize(None)
+    flood_end = pd.Timestamp(event["flood_period"][1]).tz_localize(None)
+
+    fig = plt.figure(figsize=(14.0, 6.0))
+    gs = GridSpec(2, 1, figure=fig, hspace=0.25)
+    ax_top = fig.add_subplot(gs[0])
+    ax_bot = fig.add_subplot(gs[1], sharex=ax_top)
+
+    # --- Top panel: Whiplash index ---
+    ax_top.plot(vel_time, whiplash_vals, color=c["velocity_metric"], linewidth=lw, alpha=0.9)
+
+    # Rolling 2σ threshold
+    wh_series = pd.Series(whiplash_vals, index=vel_time)
+    wh_mean = wh_series.rolling(window=36, min_periods=12, center=True).mean()
+    wh_std = wh_series.rolling(window=36, min_periods=12, center=True).std()
+    threshold = wh_mean + 2.0 * wh_std
+    ax_top.plot(vel_time, threshold.values, color=c["climatology"],
+                linewidth=SYNTHESIS_STYLE["lines"]["reference_width"],
+                linestyle=SYNTHESIS_STYLE["lines"]["reference_style"], alpha=0.7)
+    ax_top.fill_between(vel_time, threshold.values, color=c["climatology"], alpha=0.08)
+
+    # Highlight the compound event window
+    ax_top.axvspan(drought_start, flood_end, color=c["whiplash"], alpha=0.12)
+
+    # Annotate: velocity detections during event
+    wh_flag_time = pd.DatetimeIndex(whiplash_flags.index).tz_localize(None)
+    event_mask = (wh_flag_time >= drought_start) & (wh_flag_time <= flood_end)
+    event_det = whiplash_flags[event_mask]
+    if event_det.any():
+        event_times = wh_flag_time[event_mask]
+        det_values = event_det.values[:len(event_times)]
+        first_det = event_times[det_values][:1]
+        if len(first_det):
+            det_idx = np.argmin(np.abs(vel_time - first_det[0]))
+            ax_top.annotate(
+                "compound event\ndetected",
+                xy=(vel_time[det_idx], whiplash_vals[det_idx]),
+                xytext=(vel_time[det_idx] + pd.Timedelta(days=120),
+                        whiplash_vals[det_idx] * 0.85),
+                arrowprops=dict(arrowstyle="->", color=c["whiplash"], lw=1.2),
+                fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"],
+                color=c["whiplash"], fontweight="bold",
+            )
+
+    ax_top.set_ylabel("Whiplash Index", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_top.set_title(f"Velocity Metric — {event.get('name', event_id)}",
+                     fontsize=SYNTHESIS_STYLE["fonts"]["title_size"])
+    apply_synthesis_style(ax_top)
+    add_panel_label(ax_top, "(a)")
+
+    # --- Bottom panel: SPI-3 ---
+    ax_bot.plot(spi_time, spi_vals, color=c["conventional"], linewidth=lw, alpha=0.9)
+    ax_bot.axhline(-1.0, color=c["drought"], linewidth=0.7, linestyle="--", alpha=0.7)
+    ax_bot.axhline(1.0, color=c["flood"], linewidth=0.7, linestyle="--", alpha=0.7)
+    ax_bot.fill_between(spi_time, spi_vals, -1.0,
+                        where=spi_vals < -1.0, color=c["drought"], alpha=0.2)
+    ax_bot.fill_between(spi_time, spi_vals, 1.0,
+                        where=spi_vals > 1.0, color=c["flood"], alpha=0.2)
+    ax_bot.axvspan(drought_start, flood_end, color=c["whiplash"], alpha=0.12)
+
+    # Annotate normal onsets that trigger SPI but not velocity
+    spi_flag_time = pd.DatetimeIndex(spi_flags.index).tz_localize(None)
+    # Find SPI detections outside the event window
+    outside_event = np.asarray((spi_flag_time < drought_start) | (spi_flag_time > flood_end))
+    spi_outside = spi_flags[outside_event[:len(spi_flags)]]
+    spi_outside_times = spi_flag_time[outside_event]
+
+    annotated_count = 0
+    for t, flag_val in zip(spi_outside_times, spi_outside.values):
+        if not flag_val or annotated_count >= 2:
+            continue
+        # Check if velocity also fires here
+        closest_wh = np.argmin(np.abs(wh_flag_time - t))
+        if closest_wh < len(whiplash_flags) and not whiplash_flags.iloc[closest_wh]:
+            spi_idx = np.argmin(np.abs(spi_time - t))
+            if spi_idx < len(spi_vals):
+                ax_bot.annotate(
+                    "normal onset\n(SPI fires, velocity quiet)",
+                    xy=(spi_time[spi_idx], spi_vals[spi_idx]),
+                    xytext=(spi_time[spi_idx] + pd.Timedelta(days=90),
+                            spi_vals[spi_idx] + 0.8),
+                    arrowprops=dict(arrowstyle="->", color=c["conventional"], lw=1.0),
+                    fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"] - 1,
+                    color=c["conventional"],
+                )
+                annotated_count += 1
+
+    ax_bot.set_ylabel("SPI-3", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_bot.set_xlabel("Date", fontsize=SYNTHESIS_STYLE["fonts"]["label_size"])
+    ax_bot.set_title("Conventional Index (SPI-3)",
+                     fontsize=SYNTHESIS_STYLE["fonts"]["title_size"])
+    apply_synthesis_style(ax_bot)
+    add_panel_label(ax_bot, "(b)")
+
+    return fig, [ax_top, ax_bot]
+
+
+# ---------------------------------------------------------------------------
+# Composite figure: Geographic Context — Figure 4 (T016)
+# ---------------------------------------------------------------------------
+
+
+def plot_geographic_context(
+    events: list[dict],
+) -> tuple[plt.Figure, plt.Axes]:
+    """Generate Figure 4: Sub-Saharan Africa basemap with event region boxes."""
+    c = SYNTHESIS_STYLE["colors"]
+    region_colors = [c["whiplash"], c["flood"], c["drought"]]
+
+    try:
+        import cartopy.crs as ccrs
+        import cartopy.feature as cfeature
+
+        projection = ccrs.PlateCarree()
+        fig = plt.figure(figsize=(9.0, 8.0))
+        ax = plt.axes(projection=projection)
+        ax.set_extent([-20, 55, -36, 38], crs=projection)
+        ax.add_feature(cfeature.LAND, facecolor="#f0f0f0")
+        ax.add_feature(cfeature.OCEAN, facecolor="#d9eef7")
+        ax.add_feature(cfeature.COASTLINE, linewidth=0.6)
+        ax.add_feature(cfeature.BORDERS, linewidth=0.3, linestyle=":")
+        ax.gridlines(draw_labels=True, linewidth=0.2, color="gray",
+                     alpha=0.4, linestyle="--")
+    except Exception:
+        fig, ax = plt.subplots(figsize=(9.0, 8.0))
+        ax.set_xlim(-20, 55)
+        ax.set_ylim(-36, 38)
+        ax.set_xlabel("Longitude")
+        ax.set_ylabel("Latitude")
+        projection = None
+
+    for idx, event in enumerate(events):
+        region = event.get("region", event)
+        lat_min = float(region["lat_min"])
+        lat_max = float(region["lat_max"])
+        lon_min = float(region["lon_min"])
+        lon_max = float(region["lon_max"])
+        color = region_colors[idx % len(region_colors)]
+
+        rect_x = [lon_min, lon_max, lon_max, lon_min, lon_min]
+        rect_y = [lat_min, lat_min, lat_max, lat_max, lat_min]
+
+        plot_kwargs = {}
+        if projection is not None:
+            plot_kwargs["transform"] = projection
+
+        ax.plot(rect_x, rect_y, color=color, linewidth=2.0, **plot_kwargs)
+        ax.fill(rect_x, rect_y, color=color, alpha=0.15, **plot_kwargs)
+
+        # Label
+        label_x = lon_max + 1.5
+        label_y = (lat_min + lat_max) / 2
+        name = event.get("name", event.get("id", f"Event {idx + 1}"))
+        ax.text(label_x, label_y, name,
+                fontsize=SYNTHESIS_STYLE["fonts"]["label_size"],
+                fontweight="bold", color=color,
+                va="center", ha="left",
+                **plot_kwargs)
+
+    # Scalability annotation
+    ax.text(0.02, 0.02,
+            "Boxes: MVP case studies\nFull analysis: all of Sub-Saharan Africa",
+            transform=ax.transAxes,
+            fontsize=SYNTHESIS_STYLE["fonts"]["tick_size"],
+            fontstyle="italic", color="#666666",
+            va="bottom", ha="left",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8))
+
+    ax.set_title("Geographic Context: Whiplash Detection MVP",
+                 fontsize=SYNTHESIS_STYLE["fonts"]["title_size"],
+                 fontfamily=SYNTHESIS_STYLE["fonts"]["family"])
+    add_panel_label(ax, "(a)")
+
+    return fig, ax
