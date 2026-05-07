@@ -1,0 +1,34 @@
+metadata:
+  created: '2026-04-15'
+  source_data: GLDAS-2.1 dekadal rootzone_sm (existing cache)
+  selection_seed: 42
+  terciles_per_region: 3
+  cells_per_tercile: 1
+  valid_dekads_threshold_pct: 80.0
+regions:
+  east_africa_2010_2011:
+    cells:
+    - region_id: east_africa_2010_2011
+      cell_id: EAF1_T1_01
+      lat: -1.5
+      lon: 36.0
+      tercile: dry
+      long_term_mean_sm: 141.03526306152344
+      valid_dekads_pct: 100.0
+      selection_seed: 42
+    - region_id: east_africa_2010_2011
+      cell_id: EAF1_T2_01
+      lat: -0.25
+      lon: 39.5
+      tercile: mid
+      long_term_mean_sm: 144.88531494140625
+      valid_dekads_pct: 100.0
+      selection_seed: 42
+    - region_id: east_africa_2010_2011
+      cell_id: EAF1_T3_01
+      lat: 2.0
+      lon: 37.25
+      tercile: wet
+      long_term_mean_sm: 146.68527221679688
+      valid_dekads_pct: 100.0
+      selection_seed: 42
