@@ -511,3 +511,257 @@ def load_skill_curves(
     if not in_path.exists():
         raise FileNotFoundError(f"Skill-curve file not found: {in_path}")
     return xr.open_dataset(in_path)
+
+
+# ---------------------------------------------------------------------------
+# Multivariate EDM wrappers (Feature 008)
+# ---------------------------------------------------------------------------
+
+
+def run_ccm(
+    df: pd.DataFrame,
+    columns: str,
+    target: str,
+    E: int = 1,
+    lib_sizes: list[int] | None = None,
+    sample: int = 100,
+    seed: int = 42,
+    exclusion_radius: int = 1,
+) -> pd.DataFrame:
+    """Run Convergent Cross-Mapping via ``pyEDM.CCM()``.
+
+    Returns the ``LibMeans`` DataFrame with columns
+    ``[LibSize, "{columns}:{target}", "{target}:{columns}"]``.
+    """
+    n_points = len(df)
+    if lib_sizes is None:
+        lib_sizes = [int(n_points * f) for f in (0.1, 0.2, 0.3, 0.5, 0.7, 0.9)]
+
+    lib_sizes_str = " ".join(str(s) for s in lib_sizes)
+
+    ccm_out = pyEDM.CCM(
+        dataFrame=df,
+        columns=columns,
+        target=target,
+        libSizes=lib_sizes_str,
+        sample=int(sample),
+        E=int(E),
+        Tp=0,
+        tau=-1,
+        exclusionRadius=int(exclusion_radius),
+        seed=int(seed) if seed is not None else None,
+        showPlot=False,
+    )
+
+    # pyEDM.CCM returns a dict; the main result is under 'LibMeans'.
+    if isinstance(ccm_out, dict):
+        lib_means = ccm_out.get("LibMeans", ccm_out)
+    else:
+        lib_means = ccm_out
+
+    if not isinstance(lib_means, pd.DataFrame):
+        raise ValueError(f"Unexpected CCM output type: {type(lib_means)}")
+
+    return lib_means
+
+
+def multivariate_simplex_sweep(
+    df: pd.DataFrame,
+    columns: list[str],
+    target: str,
+    E_range: range = range(1, 6),
+    tau_range: tuple[int, ...] = (1, 2, 3),
+    exclusion_radius: int = 1,
+) -> dict[str, Any]:
+    """Sweep E and tau for a multivariate Simplex configuration.
+
+    ``columns`` are passed as a space-separated string to ``pyEDM.Simplex()``.
+    With N columns and embedding dimension E, pyEDM constructs N×E lagged
+    dimensions.
+
+    Returns dict with: optimal_E, optimal_tau, peak_rho, total_dimensions,
+    skill_curves (E_sweep DataFrame, tau_sweep DataFrame).
+    """
+    n_points = len(df)
+    columns_str = " ".join(columns)
+    n_cols = len(columns)
+
+    # --- E sweep at tau=1 ---
+    e_records: list[dict[str, float | int]] = []
+    for E in E_range:
+        total_dims = n_cols * int(E)
+        if total_dims > n_points / 5:
+            break  # DoF safety: skip if dimensions > series_length/5
+        simplex_out = pyEDM.Simplex(
+            dataFrame=df,
+            columns=columns_str,
+            target=target,
+            lib=f"1 {n_points}",
+            pred=f"1 {n_points}",
+            E=int(E),
+            Tp=1,
+            tau=-1,
+            exclusionRadius=exclusion_radius,
+            showPlot=False,
+        )
+        rho, mae = _simplex_skill(simplex_out)
+        e_records.append({"E": int(E), "rho": float(rho), "mae": float(mae), "total_dims": total_dims})
+
+    e_sweep = pd.DataFrame(e_records)
+    if e_sweep.empty:
+        raise ValueError(f"No valid E values for columns={columns} on series of length {n_points}.")
+
+    best_e_row = e_sweep.sort_values(["rho", "E"], ascending=[False, True]).iloc[0]
+    optimal_E = int(best_e_row["E"])
+    peak_rho_e = float(best_e_row["rho"])
+
+    # --- tau sweep at optimal E ---
+    tau_records: list[dict[str, float | int]] = []
+    for tau in tau_range:
+        simplex_out = pyEDM.Simplex(
+            dataFrame=df,
+            columns=columns_str,
+            target=target,
+            lib=f"1 {n_points}",
+            pred=f"1 {n_points}",
+            E=optimal_E,
+            Tp=1,
+            tau=-int(tau),
+            exclusionRadius=exclusion_radius,
+            showPlot=False,
+        )
+        rho, _ = _simplex_skill(simplex_out)
+        tau_records.append({"tau": int(tau), "rho": float(rho)})
+
+    tau_sweep = pd.DataFrame(tau_records)
+    best_tau_row = tau_sweep.sort_values(["rho", "tau"], ascending=[False, True]).iloc[0]
+    optimal_tau = int(best_tau_row["tau"])
+    peak_rho = float(best_tau_row["rho"])
+
+    return {
+        "optimal_E": optimal_E,
+        "optimal_tau": optimal_tau,
+        "peak_rho": peak_rho,
+        "total_dimensions": n_cols * optimal_E,
+        "skill_curves": {
+            "E_sweep": e_sweep,
+            "tau_sweep": tau_sweep,
+        },
+    }
+
+
+def _build_multivariate_embedded_df(
+    df: pd.DataFrame,
+    columns: list[str],
+    E: int,
+    tau: int,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Pre-embed multivariate columns with delay lags for ``embedded=True`` usage.
+
+    For N columns and embedding dimension E, creates N×E lagged columns.
+    Returns the embedded DataFrame (with ``Time`` column) and the list of
+    embedded column names.
+    """
+    n_points = len(df)
+    delay = abs(int(tau))
+    e_dim = int(E)
+
+    embedded_cols: dict[str, np.ndarray] = {}
+    col_names: list[str] = []
+    for col in columns:
+        values = df[col].values.astype(float)
+        for k in range(e_dim):
+            lag = k * delay
+            name = f"{col}_lag{k}"
+            arr = np.full(n_points, np.nan, dtype=float)
+            arr[lag:] = values[: n_points - lag]
+            embedded_cols[name] = arr
+            col_names.append(name)
+
+    frame = pd.DataFrame(embedded_cols)
+    frame.insert(0, "Time", np.arange(1, n_points + 1, dtype=int))
+    # Add the target column unlagged (needed for pyEDM).
+    if "target_col" not in frame.columns:
+        frame["target_col"] = df[columns[0]].values.astype(float)  # target = first column by default
+    # Drop rows with NaN from embedding.
+    frame = frame.dropna().reset_index(drop=True)
+    frame["Time"] = np.arange(1, len(frame) + 1, dtype=int)
+    return frame, col_names
+
+
+def multivariate_smap_nonlinearity(
+    df: pd.DataFrame,
+    columns: list[str],
+    target: str,
+    E: int,
+    tau: int = 1,
+    theta_range: tuple[float, ...] = (0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8),
+    exclusion_radius: int = 1,
+) -> dict[str, Any]:
+    """S-map theta sweep on a multivariate embedding.
+
+    pyEDM requires ``embedded=True`` for multivariate S-map. This function
+    pre-embeds the columns with delay lags and sweeps theta manually.
+
+    Returns: optimal_theta, nonlinearity_confirmed, theta_sweep DataFrame.
+    """
+    # Pre-embed.
+    embedded_df, col_names = _build_multivariate_embedded_df(df, columns, E=E, tau=tau)
+    # Overwrite target column with the actual target values.
+    target_vals = df[target].values.astype(float)
+    max_lag = (E - 1) * abs(tau)
+    embedded_df["target_col"] = target_vals[max_lag: max_lag + len(embedded_df)]
+
+    n_points = len(embedded_df)
+    columns_str = " ".join(col_names)
+
+    records: list[dict[str, float]] = []
+    for theta in theta_range:
+        try:
+            smap_out = pyEDM.SMap(
+                dataFrame=embedded_df,
+                columns=columns_str,
+                target="target_col",
+                lib=f"1 {n_points}",
+                pred=f"1 {n_points}",
+                E=len(col_names),
+                Tp=1,
+                tau=-1,
+                theta=float(theta),
+                exclusionRadius=exclusion_radius,
+                embedded=True,
+                showPlot=False,
+            )
+            if isinstance(smap_out, dict):
+                pred = smap_out.get("predictions", smap_out)
+            else:
+                pred = smap_out
+            valid = pred[["Observations", "Predictions"]].dropna()
+            if valid.empty:
+                rho = float("nan")
+            else:
+                rho = float(valid["Observations"].corr(valid["Predictions"]))
+        except Exception:
+            rho = float("nan")
+        records.append({"Theta": float(theta), "rho": rho})
+
+    theta_sweep = pd.DataFrame(records).sort_values("Theta").reset_index(drop=True)
+
+    rho_at_zero_row = theta_sweep.loc[np.isclose(theta_sweep["Theta"], 0.0)]
+    if rho_at_zero_row.empty:
+        rho_at_zero = float(theta_sweep.iloc[0]["rho"])
+    else:
+        rho_at_zero = float(rho_at_zero_row.iloc[0]["rho"])
+
+    positive_theta = theta_sweep.loc[theta_sweep["Theta"] > 0.0]
+    max_nonzero_rho = float(positive_theta["rho"].max()) if not positive_theta.empty else float("-inf")
+    nonlinearity_confirmed = bool(max_nonzero_rho > rho_at_zero)
+
+    optimal_theta_row = theta_sweep.sort_values(["rho", "Theta"], ascending=[False, True]).iloc[0]
+    optimal_theta = float(optimal_theta_row["Theta"])
+
+    return {
+        "optimal_theta": optimal_theta,
+        "nonlinearity_confirmed": nonlinearity_confirmed,
+        "theta_sweep": theta_sweep,
+    }
