@@ -1230,3 +1230,644 @@ def combine_regional_datasets(
     }
     combined.to_netcdf(out_path, encoding=encoding, **netcdf_opts)
     return out_path
+
+
+# ---------------------------------------------------------------------------
+# Point-scale embedding recovery (Feature 007)
+# ---------------------------------------------------------------------------
+
+_GLDAS_LAT_START = -59.875
+_GLDAS_LON_START = -179.875
+_GLDAS_STEP = 0.25
+_GLDAS_OPENDAP_BASE = (
+    "https://hydro1.gesdisc.eosdis.nasa.gov/opendap/GLDAS/GLDAS_NOAH025_3H.2.1"
+)
+
+
+def _gldas_lat_idx(lat: float) -> int:
+    return int(round((float(lat) - _GLDAS_LAT_START) / _GLDAS_STEP))
+
+
+def _gldas_lon_idx(lon: float) -> int:
+    return int(round((float(lon) - _GLDAS_LON_START) / _GLDAS_STEP))
+
+
+def _snap_to_gldas_grid(lat: float, lon: float) -> tuple[float, float]:
+    """Snap an arbitrary (lat, lon) to the nearest GLDAS 0.25 degree centroid."""
+    lat_snap = round((float(lat) + 89.875) / 0.25) * 0.25 - 89.875
+    lon_snap = round((float(lon) + 179.875) / 0.25) * 0.25 - 179.875
+    return round(lat_snap, 3), round(lon_snap, 3)
+
+
+def _neighborhood_coords(center_lat: float, center_lon: float, scale: str) -> list[tuple[float, float]]:
+    """Return list of (lat, lon) centroids for a (scale x scale) neighborhood."""
+    size = {"single": 1, "3x3": 3, "5x5": 5}.get(scale)
+    if size is None:
+        raise ValueError(f"Unsupported cluster scale: {scale!r}")
+    offsets = [0.25 * (i - size // 2) for i in range(size)]
+    lat_c, lon_c = _snap_to_gldas_grid(center_lat, center_lon)
+    coords: list[tuple[float, float]] = []
+    for dlat in offsets:
+        for dlon in offsets:
+            coords.append((round(lat_c + dlat, 3), round(lon_c + dlon, 3)))
+    return coords
+
+
+def _opendap_granule_url(dt: datetime) -> str:
+    doy = dt.timetuple().tm_yday
+    return (
+        f"{_GLDAS_OPENDAP_BASE}/{dt.year}/{doy:03d}/"
+        f"GLDAS_NOAH025_3H.A{dt.strftime('%Y%m%d')}.{dt.strftime('%H%M')}.021.nc4"
+    )
+
+
+def _parse_opendap_ascii(text: str) -> dict[str, np.ndarray]:
+    """Parse an OPeNDAP .ascii response into variable arrays.
+
+    The GES DISC OPeNDAP ASCII format for a 3-D variable slice looks like::
+
+        VarName.lon, 36.125, 36.375, ...
+        VarName.VarName[VarName.time=T][VarName.lat=L], v1, v2, ...
+        VarName.VarName[VarName.time=T][VarName.lat=L], v1, v2, ...
+
+    Each ``VarName.VarName[...][...], ...`` line is one lat row of data.
+
+    Returns a dict mapping variable names to 2-D numpy arrays (lat × lon).
+    """
+    result: dict[str, np.ndarray] = {}
+    current_var: str | None = None
+    rows: list[list[float]] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("Dataset:"):
+            continue
+
+        # Coordinate header: "VarName.lon, ..." — skip (we reconstruct coords).
+        if ".lon," in line or ".lat," in line or ".time," in line:
+            # But extract the variable name as context.
+            token = line.split(".")[0]
+            if token and token != current_var:
+                if current_var is not None and rows:
+                    result[current_var] = np.array(rows, dtype="float32")
+                current_var = token
+                rows = []
+            continue
+
+        # Data row: "VarName.VarName[...][...], val1, val2, ..."
+        if "[" in line and "]," in line:
+            idx = line.index("],") + 2
+            vals_str = line[idx:]
+            try:
+                vals = [float(v.strip()) for v in vals_str.split(",") if v.strip()]
+                if vals:
+                    rows.append(vals)
+            except ValueError:
+                pass
+            continue
+
+    if current_var is not None and rows:
+        result[current_var] = np.array(rows, dtype="float32")
+    return result
+
+
+def download_gldas_3hourly_opendap(
+    cells: Sequence[Any],
+    start_date: str,
+    end_date: str,
+    raw_dir: str | Path,
+    variables: list[str] | None = None,
+    max_workers: int = 10,
+    max_retries: int = 3,
+) -> dict[str, Path]:
+    """Download GLDAS-2.1 3-hourly data via OPeNDAP point extraction.
+
+    Instead of downloading full global granules (~5 MB each), this function
+    queries the GES DISC OPeNDAP server with spatial constraints, transferring
+    only the bounding-box slice that covers the requested cells (~7 KB per
+    granule). With 10 concurrent workers, throughput is approximately
+    10 minutes per year of data.
+
+    Requires NASA Earthdata credentials in ``~/.netrc`` with an entry for
+    ``urs.earthdata.nasa.gov`` and GES DISC data access authorization.
+
+    Returns mapping ``cell_id -> Path`` to per-cell 3-hourly NetCDFs.
+    """
+    import netrc as _netrc
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from datetime import timedelta
+
+    raw_dir = Path(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    variables = variables or ["SoilMoi10_40cm_inst", "SoilMoi40_100cm_inst"]
+
+    cell_list = list(cells)
+    anchor_lookup = {
+        getattr(c, "cell_id"): (_snap_to_gldas_grid(float(getattr(c, "lat")), float(getattr(c, "lon"))))
+        for c in cell_list
+    }
+    per_cell_paths: dict[str, Path] = {
+        cid: raw_dir / f"{cid}_3hourly.nc" for cid in anchor_lookup
+    }
+
+    # Idempotency: skip if all per-cell NetCDFs exist and span the requested range.
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
+    all_done = True
+    for cid, path in per_cell_paths.items():
+        if not path.exists():
+            all_done = False
+            break
+        try:
+            with xr.open_dataset(path) as ds_existing:
+                tvals = pd.DatetimeIndex(ds_existing["time"].values)
+                if tvals.min() > start_ts or tvals.max() < end_ts:
+                    all_done = False
+                    break
+        except Exception:
+            all_done = False
+            break
+    if all_done:
+        print(f"All {len(per_cell_paths)} per-cell NetCDFs already span {start_date}–{end_date}; skipping download.")
+        return per_cell_paths
+
+    # Earthdata credentials from ~/.netrc.
+    try:
+        nr = _netrc.netrc()
+        ea_user, _, ea_pwd = nr.authenticators("urs.earthdata.nasa.gov")
+    except Exception as exc:
+        raise ConnectionError(
+            "NASA Earthdata credentials not found in ~/.netrc. "
+            "Run: python -c \"import earthaccess; earthaccess.login(persist=True)\""
+        ) from exc
+
+    # Compute bounding-box grid indices across all cells.
+    all_lats = [v[0] for v in anchor_lookup.values()]
+    all_lons = [v[1] for v in anchor_lookup.values()]
+    lat_lo = _gldas_lat_idx(min(all_lats))
+    lat_hi = _gldas_lat_idx(max(all_lats))
+    lon_lo = _gldas_lon_idx(min(all_lons))
+    lon_hi = _gldas_lon_idx(max(all_lons))
+    constraint = ",".join(
+        f"{v}[0:1:0][{lat_lo}:{lat_hi}][{lon_lo}:{lon_hi}]" for v in variables
+    )
+
+    # Build the grid coordinates for the bbox slice.
+    bbox_lats = np.array(
+        [_GLDAS_LAT_START + i * _GLDAS_STEP for i in range(lat_lo, lat_hi + 1)]
+    )
+    bbox_lons = np.array(
+        [_GLDAS_LON_START + i * _GLDAS_STEP for i in range(lon_lo, lon_hi + 1)]
+    )
+
+    # Map each cell_id to its (lat_idx, lon_idx) within the bbox slice.
+    cell_bbox_idx: dict[str, tuple[int, int]] = {}
+    for cid, (clat, clon) in anchor_lookup.items():
+        li = int(np.argmin(np.abs(bbox_lats - clat)))
+        lo = int(np.argmin(np.abs(bbox_lons - clon)))
+        cell_bbox_idx[cid] = (li, lo)
+
+    # Generate all 3-hourly timestamps.
+    timestamps = pd.date_range(start_date, end_date, freq="3h")
+    urls = [(ts.to_pydatetime(), _opendap_granule_url(ts.to_pydatetime())) for ts in timestamps]
+    n_total = len(urls)
+    print(f"Fetching {n_total} granules via OPeNDAP ({lat_hi-lat_lo+1}×{lon_hi-lon_lo+1} bbox)…")
+
+    # Accumulate per-cell data.
+    cell_times: dict[str, list] = {cid: [] for cid in anchor_lookup}
+    cell_values: dict[str, dict[str, list]] = {
+        cid: {v: [] for v in variables} for cid in anchor_lookup
+    }
+
+    def _fetch_one(ts_url: tuple) -> tuple | None:
+        ts, url = ts_url
+        s = requests.Session()
+        s.auth = (ea_user, ea_pwd)
+        for attempt in range(int(max_retries)):
+            try:
+                r = s.get(f"{url}.ascii?{constraint}", allow_redirects=True, timeout=60)
+                if r.status_code == 200:
+                    parsed = _parse_opendap_ascii(r.text)
+                    return (ts, parsed)
+                if r.status_code in (429, 503):
+                    time.sleep(1 + attempt)
+            except Exception:
+                time.sleep(1)
+        return None
+
+    completed = 0
+    with ThreadPoolExecutor(max_workers=int(max_workers)) as pool:
+        futures = {pool.submit(_fetch_one, u): u for u in urls}
+        for fut in as_completed(futures):
+            result = fut.result()
+            completed += 1
+            if completed % 500 == 0 or completed == n_total:
+                print(f"  {completed}/{n_total} granules processed…")
+            if result is None:
+                continue
+            ts, parsed = result
+            for cid, (li, lo) in cell_bbox_idx.items():
+                cell_times[cid].append(np.datetime64(ts))
+                for v in variables:
+                    arr = parsed.get(v)
+                    if arr is not None and li < arr.shape[0] and lo < arr.shape[1]:
+                        cell_values[cid][v].append(float(arr[li, lo]))
+                    else:
+                        cell_values[cid][v].append(float("nan"))
+
+    # Save per-cell NetCDFs.
+    netcdf_opts, _ = _netcdf_write_options()
+    for cid in anchor_lookup:
+        if not cell_times[cid]:
+            continue
+        sort_idx = np.argsort(cell_times[cid])
+        time_arr = np.array(cell_times[cid])[sort_idx]
+        ds_out = xr.Dataset(
+            {
+                v: xr.DataArray(
+                    np.array(cell_values[cid][v], dtype="float32")[sort_idx],
+                    coords={"time": time_arr},
+                    dims=("time",),
+                    attrs={"units": "kg m-2"},
+                )
+                for v in variables
+            },
+            attrs={
+                "source": "GLDAS-2.1 3-hourly via OPeNDAP (GLDAS_NOAH025_3H v2.1)",
+                "cell_id": cid,
+                "feature": "007-pointscale-embedding-recovery",
+            },
+        )
+        ds_out.to_netcdf(per_cell_paths[cid], **netcdf_opts)
+        print(f"  Saved {cid}: {per_cell_paths[cid]} ({len(time_arr)} timesteps)")
+
+    return per_cell_paths
+
+
+def download_gldas_3hourly_pointcells(
+    cells: Sequence[Any],
+    start_date: str,
+    end_date: str,
+    raw_dir: str | Path,
+    chunk_by_year: bool = True,
+    neighborhood_scale: str = "single",
+    variables: list[str] | None = None,
+) -> dict[str, Path]:
+    """Download GLDAS-2.1 3-hourly granules and extract per-cell time series.
+
+    Args:
+        cells: Iterable of SelectedCell-like objects with ``cell_id``, ``lat``,
+            ``lon`` attributes.
+        start_date: Inclusive start (``YYYY-MM-DD``).
+        end_date: Inclusive end (``YYYY-MM-DD``).
+        raw_dir: Directory to write per-cell NetCDF extracts.
+        chunk_by_year: If True, process one year at a time and delete the
+            globe granules between years to bound disk usage.
+        neighborhood_scale: ``"single"`` (default), ``"3x3"``, or ``"5x5"``.
+            When > single, per-cell NetCDFs are still written, but the union
+            of neighborhood cells is extracted per anchor so subsequent
+            cluster builds can reuse them.
+        variables: Optional subset of soil-moisture variables to retain.
+
+    Returns:
+        Mapping ``cell_id -> Path`` of per-cell 3-hourly NetCDFs. Each file
+        contains a single (lat, lon) point and the selected variables over
+        the date range.
+
+    Notes:
+        * Idempotent: skips cells whose per-cell NetCDF already covers the
+          requested date range.
+        * Requires earthaccess auth (uses :func:`authenticate_earthdata`).
+    """
+    try:
+        import earthaccess
+    except Exception as exc:  # pragma: no cover - optional dependency check
+        raise ConnectionError(f"earthaccess is required for downloading: {exc}") from exc
+
+    raw_dir = Path(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    variables = variables or DEFAULT_SOIL_MOISTURE_VARIABLES
+
+    cell_list = list(cells)
+    anchor_lookup = {getattr(c, "cell_id"): (float(getattr(c, "lat")), float(getattr(c, "lon"))) for c in cell_list}
+
+    # Expand anchors to the full set of (lat, lon) points we need to extract.
+    point_to_anchors: dict[tuple[float, float], list[str]] = {}
+    for cell_id, (lat, lon) in anchor_lookup.items():
+        for plat, plon in _neighborhood_coords(lat, lon, neighborhood_scale):
+            point_to_anchors.setdefault((plat, plon), []).append(cell_id)
+
+    per_cell_paths: dict[str, Path] = {cid: raw_dir / f"{cid}_3hourly.nc" for cid in anchor_lookup}
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
+
+    # Quick idempotent check: per-cell NetCDF already spans the range.
+    to_download_anchors: list[str] = []
+    for cid, path in per_cell_paths.items():
+        if path.exists():
+            try:
+                with xr.open_dataset(path) as ds_existing:
+                    tvals = pd.DatetimeIndex(ds_existing["time"].values)
+                    if tvals.min() <= start_ts and tvals.max() >= end_ts:
+                        continue
+            except Exception:
+                pass
+        to_download_anchors.append(cid)
+
+    if not to_download_anchors:
+        return per_cell_paths
+
+    if not authenticate_earthdata():
+        raise ConnectionError("Unable to authenticate with NASA Earthdata.")
+
+    # Compute overall lat/lon bounding box that covers every needed point.
+    all_lats = [p[0] for p in point_to_anchors]
+    all_lons = [p[1] for p in point_to_anchors]
+    # Pad slightly so we capture the exact cells.
+    bbox = (
+        float(min(all_lons) - 0.2),
+        float(min(all_lats) - 0.2),
+        float(max(all_lons) + 0.2),
+        float(max(all_lats) + 0.2),
+    )
+
+    # Iterate by year to keep disk footprint bounded.
+    years = range(start_ts.year, end_ts.year + 1) if chunk_by_year else [None]
+    accumulated: dict[str, list[xr.Dataset]] = {cid: [] for cid in to_download_anchors}
+
+    for year in years:
+        if year is None:
+            temporal = (start_date, end_date)
+        else:
+            y_start = max(start_ts, pd.Timestamp(f"{year}-01-01")).strftime("%Y-%m-%d")
+            y_end = min(end_ts, pd.Timestamp(f"{year}-12-31")).strftime("%Y-%m-%d")
+            temporal = (y_start, y_end)
+
+        granules = earthaccess.search_data(
+            short_name="GLDAS_NOAH025_3H",
+            version="2.1",
+            temporal=temporal,
+            bounding_box=bbox,
+        )
+        if not granules:
+            continue
+
+        year_dir = raw_dir / f"_staging_{year or 'all'}"
+        year_dir.mkdir(parents=True, exist_ok=True)
+        earthaccess.download(list(granules), str(year_dir))
+
+        granule_files = sorted(year_dir.glob("*.nc4"))
+        if not granule_files:
+            continue
+
+        ds_globe = xr.open_mfdataset(
+            [str(f) for f in granule_files],
+            combine="by_coords",
+            parallel=False,
+        )
+        ds_globe = ds_globe[[v for v in variables if v in ds_globe.data_vars]]
+
+        for cell_id in to_download_anchors:
+            anchor_lat, anchor_lon = anchor_lookup[cell_id]
+            plat, plon = _snap_to_gldas_grid(anchor_lat, anchor_lon)
+            try:
+                cell_slice = ds_globe.sel(lat=plat, lon=plon, method="nearest").load()
+            except Exception:
+                continue
+            accumulated[cell_id].append(cell_slice)
+
+        ds_globe.close()
+
+        # Delete staged globe granules for this year to free disk.
+        for f in granule_files:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            year_dir.rmdir()
+        except OSError:
+            pass
+
+    netcdf_opts, _ = _netcdf_write_options()
+    for cell_id, pieces in accumulated.items():
+        if not pieces:
+            continue
+        combined = xr.concat(pieces, dim="time").sortby("time")
+        # Drop duplicate timestamps if any (granule boundaries overlap).
+        _, idx = np.unique(combined["time"].values, return_index=True)
+        combined = combined.isel(time=sorted(idx))
+        combined.attrs.update(
+            {
+                "source": "GLDAS-2.1 3-hourly (GLDAS_NOAH025_3H v2.1)",
+                "cell_id": cell_id,
+                "feature": "007-pointscale-embedding-recovery",
+            }
+        )
+        out_path = per_cell_paths[cell_id]
+        combined.to_netcdf(out_path, **netcdf_opts)
+        combined.close()
+
+    return per_cell_paths
+
+
+def _pentad_index(timestamps: pd.DatetimeIndex) -> np.ndarray:
+    """Assign each timestamp to an integer pentad-of-month index.
+
+    Pentads are month-anchored: days 1-5 -> 0, 6-10 -> 1, 11-15 -> 2,
+    16-20 -> 3, 21-25 -> 4, 26-end -> 5.
+    """
+    day = np.asarray(timestamps.day)
+    idx = np.clip((day - 1) // 5, 0, 5)
+    return idx.astype(int)
+
+
+def aggregate_temporal(
+    ds_3hourly: xr.Dataset | xr.DataArray,
+    resolution: str,
+    min_valid_fraction: float = 0.5,
+) -> xr.Dataset | xr.DataArray:
+    """Aggregate a 3-hourly dataset to daily / pentadal / dekadal resolution.
+
+    All aggregations are unweighted arithmetic means. Periods with fewer than
+    ``min_valid_fraction`` of the expected sub-period observations valid are
+    set to NaN.
+
+    Pentads are month-anchored (1-5, 6-10, 11-15, 16-20, 21-25, 26-end).
+    Dekads follow the standard convention (1-10, 11-20, 21-end) used by
+    :func:`aggregate_to_dekadal`.
+    """
+    if resolution not in {"daily", "pentadal", "dekadal"}:
+        raise ValueError(f"resolution must be daily|pentadal|dekadal, got {resolution!r}")
+
+    return_dataarray = isinstance(ds_3hourly, xr.DataArray)
+    ds = ds_3hourly.to_dataset(name=ds_3hourly.name or "value") if return_dataarray else ds_3hourly
+
+    if "time" not in ds.dims:
+        raise ValueError("Input must include a 'time' dimension.")
+
+    # Step 1: daily aggregation with min-valid-fraction mask.
+    daily_mean = ds.resample(time="1D").mean(keep_attrs=True)
+    daily_counts = ds.resample(time="1D").count()
+    # Expected 8 sub-daily obs per day for 3-hourly GLDAS.
+    expected_per_day = 8
+    daily_valid = daily_counts >= (expected_per_day * float(min_valid_fraction))
+    daily = daily_mean.where(daily_valid)
+
+    if resolution == "daily":
+        out = daily
+    elif resolution == "pentadal":
+        ts = pd.DatetimeIndex(daily["time"].values)
+        pentad_idx = _pentad_index(ts)
+        group_labels = np.array(
+            [f"{t.year:04d}-{t.month:02d}-P{p}" for t, p in zip(ts, pentad_idx)], dtype=object
+        )
+        group_da = xr.DataArray(group_labels, coords={"time": daily["time"]}, dims=("time",), name="pentad_group")
+        grouped_mean = daily.groupby(group_da).mean("time", keep_attrs=True)
+        grouped_count = daily.notnull().astype(int).groupby(group_da).sum("time")
+        # Expected daily-obs per pentad ~5 (except last which is 3-6).
+        grouped_mean = grouped_mean.where(grouped_count >= max(1, int(round(5 * float(min_valid_fraction)))))
+
+        # Rebuild the time axis using the pentad midpoint date.
+        pentad_mid_day = {0: 3, 1: 8, 2: 13, 3: 18, 4: 23, 5: 28}
+        labels = list(grouped_mean["pentad_group"].values)
+        midpoints = []
+        for label in labels:
+            year_str, month_str, pen_str = label.split("-")
+            midpoints.append(
+                pd.Timestamp(year=int(year_str), month=int(month_str), day=pentad_mid_day[int(pen_str[1:])])
+            )
+        out = grouped_mean.rename({"pentad_group": "time"})
+        out = out.assign_coords(time=("time", np.array(midpoints, dtype="datetime64[ns]")))
+        out = out.sortby("time")
+    else:  # dekadal
+        ts = pd.DatetimeIndex(daily["time"].values)
+        dekad_of_day = np.where(ts.day <= 10, 1, np.where(ts.day <= 20, 2, 3))
+        group_labels = np.array(
+            [f"{t.year:04d}-{t.month:02d}-D{d}" for t, d in zip(ts, dekad_of_day)], dtype=object
+        )
+        group_da = xr.DataArray(group_labels, coords={"time": daily["time"]}, dims=("time",), name="dekad_group")
+        grouped_mean = daily.groupby(group_da).mean("time", keep_attrs=True)
+        grouped_count = daily.notnull().astype(int).groupby(group_da).sum("time")
+        # Expected daily-obs per dekad ~10 (except last which is 8-11).
+        grouped_mean = grouped_mean.where(grouped_count >= max(1, int(round(10 * float(min_valid_fraction)))))
+
+        midpoints = []
+        for label in list(grouped_mean["dekad_group"].values):
+            year_str, month_str, dek_str = label.split("-")
+            dekad = int(dek_str[1:])
+            midpoints.append(
+                pd.Timestamp(year=int(year_str), month=int(month_str), day=_midpoint_day(int(year_str), int(month_str), dekad))
+            )
+        out = grouped_mean.rename({"dekad_group": "time"})
+        out = out.assign_coords(time=("time", np.array(midpoints, dtype="datetime64[ns]")))
+        out = out.sortby("time")
+
+    if return_dataarray:
+        name = next(iter(out.data_vars))
+        return out[name]
+    return out
+
+
+def build_cluster_series(
+    cell: Any,
+    scale: str,
+    resolution: str,
+    raw_dir: str | Path,
+    regional_cache_dir: str | Path | None = None,
+    sm_variable: str = "rootzone_sm",
+    depth_layers: tuple[str, ...] = ("SoilMoi10_40cm_inst", "SoilMoi40_100cm_inst"),
+    min_valid_fraction: float = 0.5,
+):
+    """Construct a ClusterTimeSeries for one (cell, scale, resolution).
+
+    * ``scale="single"``: returns the anchor cell's 3-hourly NetCDF aggregated.
+    * ``scale in {"3x3","5x5"}``: area-weighted mean of the neighborhood.
+    * ``scale="regional"``: loads the existing regional dekadal NetCDF. The
+      regional cache is dekadal-only; if ``resolution`` is ``"daily"`` or
+      ``"pentadal"``, returns ``None`` (the cluster is unavailable).
+    """
+    from src.diagnostics import ClusterTimeSeries
+
+    raw_dir = Path(raw_dir)
+
+    if scale == "regional":
+        if resolution != "dekadal":
+            return None
+        if regional_cache_dir is None:
+            raise ValueError("regional_cache_dir required for scale='regional'.")
+        region_id = getattr(cell, "region_id")
+        candidates = [
+            Path(regional_cache_dir) / f"{region_id}_dekadal.nc",
+            Path(regional_cache_dir) / f"{region_id}_dekadal_sm.nc",
+        ]
+        path = next((c for c in candidates if c.exists()), None)
+        if path is None:
+            raise FileNotFoundError(f"No regional dekadal cache for {region_id} in {regional_cache_dir}.")
+        with xr.open_dataset(path) as ds:
+            if "rootzone_sm_mean" in ds.data_vars:
+                data = ds["rootzone_sm_mean"].load()
+            else:
+                da = ds[sm_variable].load() if sm_variable in ds.data_vars else ds[list(ds.data_vars)[0]].load()
+                data = compute_regional_mean(da) if ("lat" in da.dims and "lon" in da.dims) else da
+        n_missing = int(data.isnull().sum().item())
+        pct_missing = 100.0 * n_missing / max(1, data.sizes.get("time", 1))
+        return ClusterTimeSeries(
+            anchor_cell_id=getattr(cell, "cell_id"),
+            spatial_scale="regional",
+            temporal_resolution="dekadal",
+            n_cells_included=-1,
+            data=data.rename(getattr(cell, "cell_id")),
+            pct_missing=pct_missing,
+        )
+
+    if scale not in {"single", "3x3", "5x5"}:
+        raise ValueError(f"Unknown scale: {scale!r}")
+
+    anchor_lat = float(getattr(cell, "lat"))
+    anchor_lon = float(getattr(cell, "lon"))
+    coords = _neighborhood_coords(anchor_lat, anchor_lon, scale)
+
+    if scale == "single":
+        path = raw_dir / f"{getattr(cell, 'cell_id')}_3hourly.nc"
+        if not path.exists():
+            raise FileNotFoundError(f"Missing 3-hourly NetCDF for {getattr(cell, 'cell_id')}: {path}")
+        ds_3h = xr.open_dataset(path)
+    else:
+        # Expect the caller to have pre-downloaded each neighborhood cell as its own NetCDF.
+        # Naming convention: {anchor_cell_id}__nbr_{lat}_{lon}_3hourly.nc. If not present,
+        # attempt to slice from the anchor's 3-hourly file (single-point only).
+        raise NotImplementedError(
+            "Multi-cell cluster building (3x3 / 5x5) is scheduled for US3 (T018-T020); "
+            "US1/US2 only require scale='single' or scale='regional'."
+        )
+
+    # Compute rootzone SM if raw layers present; otherwise assume the variable already is rootzone.
+    if all(layer in ds_3h.data_vars for layer in depth_layers):
+        rootzone = compute_rootzone_sm(ds_3h, layers=list(depth_layers))
+        ds_input = rootzone.to_dataset(name="rootzone_sm")
+    elif sm_variable in ds_3h.data_vars:
+        ds_input = ds_3h[[sm_variable]].rename({sm_variable: "rootzone_sm"})
+    else:
+        raise KeyError(
+            f"No rootzone layers or {sm_variable!r} variable found in {path}; "
+            f"have {list(ds_3h.data_vars)}."
+        )
+
+    aggregated = aggregate_temporal(ds_input, resolution=resolution, min_valid_fraction=min_valid_fraction)
+    data = aggregated["rootzone_sm"] if isinstance(aggregated, xr.Dataset) else aggregated
+    data = data.rename(getattr(cell, "cell_id"))
+
+    n_total = int(data.sizes.get("time", 0))
+    n_missing = int(data.isnull().sum().item())
+    pct_missing = 100.0 * n_missing / max(1, n_total)
+
+    ds_3h.close()
+    return ClusterTimeSeries(
+        anchor_cell_id=getattr(cell, "cell_id"),
+        spatial_scale=scale,
+        temporal_resolution=resolution,
+        n_cells_included=1,
+        data=data,
+        pct_missing=pct_missing,
+    )

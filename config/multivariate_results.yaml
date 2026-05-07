@@ -1,0 +1,100 @@
+metadata:
+  updated: '2026-04-17T16:03:26.272651+00:00'
+  feature: 008-multivariate-embedding
+ccm:
+  east_africa_2010_2011:
+    region_id: east_africa_2010_2011
+    n_significant_pairs: 5
+    any_sm_coupling: true
+    gate_recommendation: proceed
+    ccm_results:
+    - region_id: east_africa_2010_2011
+      var_a: sm
+      var_b: precip
+      E: 1
+      library_sizes:
+      - 20
+      - 28
+      - 41
+      - 60
+      - 87
+      - 126
+      - 183
+      rho_a_to_b:
+      - 0.8972916000000001
+      - 0.9110395
+      - 0.9155996000000001
+      - 0.9201636000000001
+      - 0.9148523000000001
+      - 0.9258554999999998
+      - 0.9303583999999999
+      rho_b_to_a:
+      - 0.8857647
+      - 0.8966122000000002
+      - 0.8959409
+      - 0.8954177
+      - 0.8860527
+      - 0.8901855000000002
+      - 0.8838829000000001
+      significant_a_to_b: true
+      significant_b_to_a: false
+    - region_id: east_africa_2010_2011
+      var_a: sm
+      var_b: pet
+      E: 1
+      library_sizes:
+      - 20
+      - 28
+      - 41
+      - 60
+      - 87
+      - 126
+      - 183
+      rho_a_to_b:
+      - 0.9530052999999998
+      - 0.9660328
+      - 0.9683463999999998
+      - 0.9702561
+      - 0.9625290000000001
+      - 0.9734428000000002
+      - 0.9749705
+      rho_b_to_a:
+      - 0.9481058
+      - 0.9612887999999999
+      - 0.9620555999999999
+      - 0.9634195000000001
+      - 0.9536224
+      - 0.9648029
+      - 0.9658023
+      significant_a_to_b: true
+      significant_b_to_a: true
+    - region_id: east_africa_2010_2011
+      var_a: precip
+      var_b: pet
+      E: 2
+      library_sizes:
+      - 20
+      - 28
+      - 41
+      - 60
+      - 87
+      - 126
+      - 183
+      rho_a_to_b:
+      - 0.9908541999999998
+      - 0.9944582
+      - 0.996718
+      - 0.9981160000000001
+      - 0.9894574
+      - 0.9993080999999999
+      - 0.9995777
+      rho_b_to_a:
+      - 0.9627069999999999
+      - 0.9752270999999999
+      - 0.9837052
+      - 0.9898226
+      - 0.9835541999999998
+      - 0.9937040000000001
+      - 0.994598
+      significant_a_to_b: true
+      significant_b_to_a: true

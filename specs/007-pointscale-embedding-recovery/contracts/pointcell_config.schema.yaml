@@ -1,0 +1,105 @@
+# YAML schema for config/pointcell_selection.yaml and config/pointcell_results.yaml
+# Documented as JSON-Schema-style YAML for human readability.
+
+# ---------------------------------------------------------------------------
+# config/pointcell_selection.yaml
+# Output of the cell-selection step. Read-only after creation.
+# ---------------------------------------------------------------------------
+pointcell_selection:
+  type: object
+  required: [metadata, regions]
+  properties:
+    metadata:
+      type: object
+      required: [created, source_data, selection_seed, terciles_per_region, cells_per_tercile]
+      properties:
+        created: { type: string, format: date }
+        source_data: { type: string, example: "GLDAS-2.1 dekadal rootzone_sm_mean (existing cache)" }
+        selection_seed: { type: integer, example: 42 }
+        terciles_per_region: { type: integer, const: 3 }
+        cells_per_tercile: { type: integer, minimum: 2, maximum: 4, example: 3 }
+        valid_dekads_threshold_pct: { type: number, const: 80.0 }
+    regions:
+      type: object
+      patternProperties:
+        "^[a-z_0-9]+$":  # region_id key
+          type: object
+          required: [bounding_box, n_candidate_cells, n_excluded_missing, cells]
+          properties:
+            bounding_box:
+              type: object
+              properties:
+                lat_min: { type: number }
+                lat_max: { type: number }
+                lon_min: { type: number }
+                lon_max: { type: number }
+            n_candidate_cells: { type: integer }
+            n_excluded_missing: { type: integer }
+            cells:
+              type: array
+              minItems: 6
+              maxItems: 12
+              items:
+                type: object
+                required: [cell_id, lat, lon, tercile, long_term_mean_sm, valid_dekads_pct]
+                properties:
+                  cell_id: { type: string, pattern: "^[A-Z]{3,4}_T[1-3]_[0-9]{2}$" }
+                  lat: { type: number }
+                  lon: { type: number }
+                  tercile: { type: string, enum: [dry, mid, wet] }
+                  long_term_mean_sm: { type: number }
+                  valid_dekads_pct: { type: number, minimum: 80.0 }
+
+# ---------------------------------------------------------------------------
+# config/pointcell_results.yaml
+# Output of the calibration step. Mirror of results.parquet for human inspection.
+# ---------------------------------------------------------------------------
+pointcell_results:
+  type: object
+  required: [metadata, results]
+  properties:
+    metadata:
+      type: object
+      required: [created, source_data, calibration_module, plateau_threshold, theta_range]
+      properties:
+        created: { type: string, format: date-time }
+        source_data: { type: string }
+        calibration_module: { type: string, example: "src.edm_core (unchanged from feature 003)" }
+        plateau_threshold: { type: number, const: 0.05 }
+        theta_range: { type: array, items: { type: number } }
+    results:
+      type: array
+      items:
+        type: object
+        required:
+          - region_id
+          - cell_id
+          - tercile
+          - spatial_scale
+          - temporal_resolution
+          - series_length
+          - optimal_E
+          - optimal_tau
+          - optimal_theta
+          - peak_rho
+          - mae_at_optimal_E
+          - nonlinearity_confirmed
+          - low_skill_warning
+          - processing_time_sec
+          - run_timestamp
+        properties:
+          region_id: { type: string }
+          cell_id: { type: string }
+          tercile: { type: string, enum: [dry, mid, wet] }
+          spatial_scale: { type: string, enum: [single, "3x3", "5x5", regional] }
+          temporal_resolution: { type: string, enum: [daily, pentadal, dekadal] }
+          series_length: { type: integer, minimum: 2 }
+          optimal_E: { type: integer, minimum: 1, maximum: 10 }
+          optimal_tau: { type: integer, minimum: 1, maximum: 3 }
+          optimal_theta: { type: number, minimum: 0 }
+          peak_rho: { type: number, minimum: -1, maximum: 1 }
+          mae_at_optimal_E: { type: number, minimum: 0 }
+          nonlinearity_confirmed: { type: boolean }
+          low_skill_warning: { type: boolean }
+          processing_time_sec: { type: number, minimum: 0 }
+          run_timestamp: { type: string, format: date-time }

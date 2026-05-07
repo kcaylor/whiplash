@@ -114,6 +114,18 @@ def plot_region_map(
         fig, ax = plt.subplots(figsize=(7.5, 6.0))
         ax.set_xlim(-20, 55)
         ax.set_ylim(-36, 38)
+        try:
+            import geopandas as gpd
+
+            _ne_url = (
+                "https://naciscdn.org/naturalearth/110m/cultural/"
+                "ne_110m_admin_0_countries.zip"
+            )
+            world = gpd.read_file(_ne_url)
+            africa = world[world["CONTINENT"] == "Africa"]
+            africa.plot(ax=ax, color="#f6f6f6", edgecolor="gray", linewidth=0.5)
+        except Exception:
+            pass
         ax.set_xlabel("Longitude")
         ax.set_ylabel("Latitude")
         ax.grid(alpha=0.25, linestyle="--", linewidth=0.7)
