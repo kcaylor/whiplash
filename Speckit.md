@@ -2,7 +2,7 @@
 
 ## 1. Constitution Prompt
 
-Use this with `\speckit.constitution` to establish the project.
+Use this with `/speckit.constitution` to establish the project.
 
 ---
 
@@ -123,7 +123,7 @@ a conference talk at AGU/EGU.
 
 ### Step 1: Data Acquisition and Dekadal Processing Pipeline
 
-Use with `\speckit.specify`:
+Use with `/speckit.specify`:
 
 ```
 STEP: Data Acquisition and Dekadal Processing Pipeline
@@ -210,9 +210,9 @@ SCALABILITY NOTES:
 
 ### Step 2: Event Catalog and Historical Documentation
 
-Use with `\speckit.specify`:
+Use with `/speckit.specify`:
 
-```
+````
 STEP: Event Catalog and Historical Documentation
 
 OBJECTIVE: Identify, document, and configure 3-5 well-documented compound
@@ -302,13 +302,13 @@ events where the compound nature and agricultural impact are unambiguous. Avoid
 events where the drought and flood are debatable or where impacts are primarily
 urban/infrastructure rather than agricultural. One well-documented event with
 clear yield data is worth three ambiguous ones.
-```
+````
 
 ---
 
 ### Step 3: Embedding Calibration and Attractor Reconstruction
 
-Use with `\speckit.specify`:
+Use with `/speckit.specify`:
 
 ```
 STEP: Embedding Calibration and Attractor Reconstruction
@@ -439,7 +439,7 @@ SCALABILITY NOTES:
 
 ### Step 4: Velocity Field and Whiplash Metric Computation
 
-Use with `\speckit.specify`:
+Use with `/speckit.specify`:
 
 ```
 STEP: Velocity Field and Whiplash Metric Computation
@@ -595,7 +595,7 @@ SCALABILITY NOTES:
 
 ### Step 5: Conventional Index Benchmarking
 
-Use with `\speckit.specify`:
+Use with `/speckit.specify`:
 
 ```
 STEP: Conventional Index Benchmarking
@@ -711,7 +711,7 @@ is a complementary capability, not a replacement.
 
 ### Step 6: Synthesis Figures and Narrative
 
-Use with `\speckit.specify`:
+Use with `/speckit.specify`:
 
 ```
 STEP: Synthesis Figures and Narrative
